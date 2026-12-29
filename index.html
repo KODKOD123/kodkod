@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>קודקוד — מטפסים לתשובה הכי נדירה</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700;900&display=swap" rel="stylesheet" />
   <style>
     :root {
       --bg-top: #211342;
@@ -23,7 +26,7 @@
       --text: #f3f0ff;
       --text-dim: #a99ec9;
       --border: rgba(255, 255, 255, 0.09);
-      --font-ui: Arial, Helvetica, sans-serif;
+      --font-ui: 'Rubik', sans-serif;
     }
 
     * {
@@ -42,6 +45,10 @@
       transition: background 1.2s ease;
       overflow-x: hidden;
       direction: rtl;
+    }
+
+    button, input, select, textarea, code {
+      font-family: var(--font-ui);
     }
 
     /* Dynamic Mountain Altitude Themes */
@@ -1676,6 +1683,37 @@
           <div id="shop-grid" class="shop-grid"></div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- MODAL: FIRST-TIME ONBOARDING (MANDATORY NICKNAME) -->
+  <div id="modal-onboarding" class="modal-backdrop hidden" style="z-index:150;">
+    <div class="modal-box" style="max-width:390px;text-align:center;">
+      <div style="display:flex;flex-direction:column;align-items:center;gap:8px;margin-top:4px;">
+        <div id="onboarding-climber-svg" class="climber-float"></div>
+        <h3 class="modal-title" style="font-size:21px;line-height:1.35;">ברוכים הבאים לקודקוד! איך קוראים לך?</h3>
+        <p style="font-size:13px;color:var(--text-dim);line-height:1.45;">
+          הכינוי שלך יופיע בטבלת הדירוג החיה ובאתגרים מול חברים.
+        </p>
+      </div>
+      <form id="onboarding-form" style="display:flex;flex-direction:column;gap:12px;" autocomplete="off">
+        <div class="field-group" style="text-align:right;">
+          <label class="field-label" for="onboarding-name-input">הכינוי שלך במשחק</label>
+          <input
+            id="onboarding-name-input"
+            class="field-input"
+            type="text"
+            minlength="2"
+            maxlength="20"
+            placeholder="למשל: דניאל, נועה..."
+            required
+          />
+        </div>
+        <div id="onboarding-error" class="hidden" style="font-size:13px;color:var(--red);font-weight:700;">
+          נא להזין כינוי באורך 2 תווים לפחות כדי להתחיל.
+        </div>
+        <button type="submit" class="btn btn-primary">🏔️ כניסה למשחק</button>
+      </form>
     </div>
   </div>
 
@@ -4654,6 +4692,33 @@
        6. APPLICATION STATE & FIREBASE REST CONFIG
        ========================================================================= */
     const DEFAULT_FIREBASE_URL = 'https://firebaseio.com';
+    const PLAYER_NAME_KEY = 'kodkod_player_name';
+
+    function getSavedPlayerName() {
+      try {
+        const raw = localStorage.getItem(PLAYER_NAME_KEY);
+        if (!raw) return '';
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+          return String(JSON.parse(trimmed) || '').trim();
+        }
+        return trimmed;
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function setSavedPlayerName(name) {
+      try {
+        localStorage.setItem(PLAYER_NAME_KEY, String(name || '').trim());
+      } catch (e) {
+        // Ignore storage errors
+      }
+    }
+
+    function hasValidPlayerName() {
+      return getSavedPlayerName().length >= 2;
+    }
 
     const DEFAULT_STATE = {
       playerName: 'מטפס',
@@ -4694,7 +4759,12 @@
     if (!state.firebaseUrl || typeof state.firebaseUrl !== 'string' || !state.firebaseUrl.trim()) {
       state.firebaseUrl = DEFAULT_FIREBASE_URL;
     }
-    if (state.playerName === 'צוללן') state.playerName = 'מטפס';
+    const savedDirectName = getSavedPlayerName();
+    if (savedDirectName.length >= 2) {
+      state.playerName = savedDirectName.slice(0, 20);
+    } else if (state.playerName === 'צוללן') {
+      state.playerName = 'מטפס';
+    }
     state.inventory = Object.assign({ radar: 1, oxygen: 1 }, state.inventory || {});
     state.unlockedSuits = Array.isArray(state.unlockedSuits) ? state.unlockedSuits : ['default'];
     state.friends = Array.isArray(state.friends) ? state.friends : [];
@@ -5584,6 +5654,11 @@
        9. CORE GAMEPLAY LOOP & TIMER
        ========================================================================= */
     function startClimb({ mode = 'daily', climbId = getClimbIdForDate(), customIndices = null, opponent = null } = {}) {
+      if (!hasValidPlayerName()) {
+        openOnboardingModal();
+        showToast('נא להזין כינוי (2 תווים לפחות) לפני תחילת המשחק.');
+        return;
+      }
       sfx.playClimb();
       const qCount = mode === 'h2h' ? 5 : (customIndices ? customIndices.length : 7);
       const indices = customIndices || getQuestionsForSeed(mode === 'practice' ? Math.floor(Math.random() * 99999) : climbId, qCount);
@@ -5944,9 +6019,11 @@
           saveState();
           renderTopBar();
           showToast('🎉 השלמת את הטיפוס היומי! +20 קריסטלים 💎');
-          syncFirebaseScore(game.climbId, finalScore, finalTime);
         }
       }
+
+      // Send final score to Firebase Realtime Database (/leaderboard/{diveId}/{playerName}.json) on every game finish
+      syncFirebaseScore(game.climbId, finalScore, finalTime, game.mode);
 
       if (game.mode === 'h2h' && game.h2hOpponent) {
         resolveH2HMatch(finalScore, finalTime, game.h2hOpponent);
@@ -6124,6 +6201,11 @@
     const OPPONENT_NAMES = ['נועם', 'מאיה', 'איתי', 'תמר', 'עידו', 'רוני', 'גיא', 'שירה', 'דניאל', 'יעל'];
 
     function startQuickH2H() {
+      if (!hasValidPlayerName()) {
+        openOnboardingModal();
+        showToast('נא להזין כינוי (2 תווים לפחות) לפני תחילת המשחק.');
+        return;
+      }
       if (state.crystals < 50) {
         showToast('אין מספיק קריסטלים! נדרשים 50 קריסטלים 💎');
         return;
@@ -6192,17 +6274,27 @@
     /* =========================================================================
        13. LEADERBOARD & LIVE FIREBASE SYNC (/leaderboard/{diveId}/{playerName}.json)
        ========================================================================= */
-    async function syncFirebaseScore(climbId, score, time) {
+    async function syncFirebaseScore(climbId, score, time, mode = 'daily') {
       const url = getFirebaseBaseUrl();
-      if (!url) return;
+      if (!url || !hasValidPlayerName()) return;
       try {
         const safeName = encodeURIComponent(toFirebaseKey(state.playerName));
         const res = await fetch(`${url}/leaderboard/${encodeURIComponent(climbId)}/${safeName}.json`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: state.playerName, score, time, suit: state.suit, updatedAt: Date.now() })
+          body: JSON.stringify({
+            name: state.playerName,
+            score,
+            time,
+            suit: state.suit,
+            mode,
+            updatedAt: Date.now()
+          })
         });
-        if (res && res.ok) cloudConnected = true;
+        if (res && res.ok) {
+          cloudConnected = true;
+          fetchFirebaseLeaderboard(climbId);
+        }
       } catch (e) {
         // Silent fail
       }
@@ -6221,7 +6313,14 @@
         if (!res.ok) return;
         cloudConnected = true;
         const data = await res.json();
-        firebasePlayers = data ? Object.values(data).filter(x => x && typeof x.score === 'number') : [];
+        firebasePlayers = data && typeof data === 'object'
+          ? Object.entries(data)
+              .map(([key, val]) => {
+                if (!val || typeof val !== 'object' || typeof val.score !== 'number') return null;
+                return Object.assign({}, val, { name: (val.name || key).trim() });
+              })
+              .filter(Boolean)
+          : [];
         statusNote.textContent = `☁️ טבלת דירוג חיה מסונכרנת (${firebasePlayers.length} מטפסים בענן)`;
         statusNote.classList.remove('hidden');
         renderLeaderboard();
@@ -6440,6 +6539,7 @@
       if (tabName === 'leaderboard') {
         renderLeaderboard();
         fetchFirebaseLeaderboard(getClimbIdForDate());
+        fetchCloudAll();
       } else if (tabName === 'h2h') {
         renderH2HHistory();
       } else if (tabName === 'shop') {
@@ -6447,6 +6547,38 @@
       } else if (tabName === 'today' && !game.active) {
         renderTodayDefaultView();
       }
+    }
+
+    function openOnboardingModal() {
+      const modal = document.getElementById('modal-onboarding');
+      const input = document.getElementById('onboarding-name-input');
+      const err = document.getElementById('onboarding-error');
+      document.getElementById('onboarding-climber-svg').innerHTML = getClimberSVG(state.suit, 66);
+      input.value = getSavedPlayerName();
+      err.classList.add('hidden');
+      modal.classList.remove('hidden');
+      setTimeout(() => input.focus(), 80);
+    }
+
+    function handleOnboardingSubmit(e) {
+      if (e) e.preventDefault();
+      const input = document.getElementById('onboarding-name-input');
+      const err = document.getElementById('onboarding-error');
+      const cleanName = input.value.trim().slice(0, 20);
+      if (cleanName.length < 2) {
+        err.classList.remove('hidden');
+        sfx.playError();
+        input.focus();
+        return;
+      }
+      err.classList.add('hidden');
+      state.playerName = cleanName;
+      setSavedPlayerName(cleanName);
+      saveState();
+      renderTopBar();
+      document.getElementById('modal-onboarding').classList.add('hidden');
+      sfx.playClimb();
+      showToast(`ברוך הבא לקודקוד, ${cleanName}! 🏔️`);
     }
 
     function renderTodayDefaultView() {
@@ -7174,18 +7306,18 @@
       });
 
       // H2H controls
-      document.getElementById('btn-h2h-quick').addEventListener('click', startQuickH2H);
-      document.getElementById('btn-h2h-friend').addEventListener('click', () => {
-        const qIndices = getQuestionsForSeed(Math.floor(Math.random() * 999999), 5);
-        const url = buildChallengeUrl({ score: 0, time: 0, climbId: getClimbIdForDate(), qIndices });
-        const msg = `⚔️ ${state.playerName} מזמין אותך לקרב ראש בראש ב"קודקוד" (5 שאלות זהות)!\n${url}`;
-        copyTextToClipboard(msg);
-      });
+      // Onboarding form submission (first-time player nickname)
+      document.getElementById('onboarding-form').addEventListener('submit', handleOnboardingSubmit);
 
       // Profile save (player name & suit only)
       document.getElementById('btn-save-profile').addEventListener('click', () => {
-        const newName = document.getElementById('input-player-name').value.trim();
-        if (newName) state.playerName = newName.slice(0, 20);
+        const newName = document.getElementById('input-player-name').value.trim().slice(0, 20);
+        if (newName.length < 2) {
+          showToast('נא להזין כינוי באורך 2 תווים לפחות.');
+          return;
+        }
+        state.playerName = newName;
+        setSavedPlayerName(newName);
         saveState();
         renderTopBar();
         document.getElementById('modal-profile').classList.add('hidden');
@@ -7214,14 +7346,21 @@
       setInterval(updateMidnightCountdown, 1000);
 
       // Secret Admin Panel URL parameter (?admin=1234)
+      let openedAdminViaUrl = false;
       try {
         const params = new URLSearchParams(window.location.search);
         if (params.get('admin') === ADMIN_PASSWORD) {
+          openedAdminViaUrl = true;
           adminUnlocked = true;
           openAnalyticsModal();
         }
       } catch (e) {
         // Ignore URL parsing errors
+      }
+
+      // First-time Onboarding Modal if no nickname is saved in localStorage (kodkod_player_name)
+      if (!openedAdminViaUrl && !hasValidPlayerName()) {
+        openOnboardingModal();
       }
     });
   </script>
