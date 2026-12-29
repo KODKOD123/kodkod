@@ -1861,8 +1861,7 @@
           </div>
           <div class="field-group">
             <label class="field-label" for="input-firebase-url">כתובת Firebase Realtime Database URL</label>
-            <input id="input-firebase-url" class="field-input" type="url" placeholder="https://kodkod-17c6d-default-rtdb.firebaseio.com
-" dir="ltr" />
+            <input id="input-firebase-url" class="field-input" type="url" placeholder="https://kodkod-17c6d-default-rtdb.firebaseio.com" dir="ltr" />
           </div>
           <button id="btn-save-dev-settings" type="button" class="btn btn-primary" style="font-size:14px;padding:10px;">💾 שמור הגדרות מערכת</button>
         </div>
@@ -4692,8 +4691,7 @@
     /* =========================================================================
        6. APPLICATION STATE & FIREBASE REST CONFIG
        ========================================================================= */
-    const DEFAULT_FIREBASE_URL = 'https://kodkod-17c6d-default-rtdb.firebaseio.com
-';
+    const DEFAULT_FIREBASE_URL = 'https://kodkod-17c6d-default-rtdb.firebaseio.com';
     const PLAYER_NAME_KEY = 'kodkod_player_name';
 
     function getSavedPlayerName() {
@@ -4758,8 +4756,14 @@
     if (typeof state.crystals !== 'number') {
       state.crystals = typeof loadedState.pearls === 'number' ? loadedState.pearls : 150;
     }
-    if (!state.firebaseUrl || typeof state.firebaseUrl !== 'string' || !state.firebaseUrl.trim()) {
+    const savedFbClean = typeof state.firebaseUrl === 'string'
+      ? state.firebaseUrl.trim().replace(/\/+$/, '')
+      : '';
+    if (!savedFbClean || savedFbClean === 'https://firebaseio.com' || savedFbClean === 'http://firebaseio.com') {
       state.firebaseUrl = DEFAULT_FIREBASE_URL;
+      safeSetLS('kodkod_state_v1', state);
+    } else {
+      state.firebaseUrl = savedFbClean;
     }
     const savedDirectName = getSavedPlayerName();
     if (savedDirectName.length >= 2) {
@@ -4787,7 +4791,11 @@
     sfx.setMuted(state.muted);
 
     function getFirebaseBaseUrl() {
-      return (state.firebaseUrl || DEFAULT_FIREBASE_URL).trim().replace(/\/+$/, '');
+      const cleaned = (state.firebaseUrl || '').trim().replace(/\/+$/, '');
+      if (!cleaned || cleaned === 'https://firebaseio.com' || cleaned === 'http://firebaseio.com') {
+        return DEFAULT_FIREBASE_URL;
+      }
+      return cleaned;
     }
 
     function toFirebaseKey(str) {
@@ -7336,6 +7344,12 @@
 
     // Bootstrap
     window.addEventListener('DOMContentLoaded', () => {
+      // Auto-override legacy/invalid Firebase URL saved in localStorage
+      const currentFb = (state.firebaseUrl || '').trim().replace(/\/+$/, '');
+      if (!currentFb || currentFb === 'https://firebaseio.com' || currentFb === 'http://firebaseio.com') {
+        state.firebaseUrl = DEFAULT_FIREBASE_URL;
+        saveState();
+      }
       reconcilePastClimbsIntoAnalytics();
       initAmbientMotes();
       parseIncomingChallenge();
