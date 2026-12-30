@@ -1606,6 +1606,18 @@
 
     .party-reveal-pts.zero { color: var(--red); }
     .party-reveal-pts.partial { color: var(--coral-alt); }
+    .party-reveal-pts.negative { color: var(--red); }
+    .party-reveal-pts.twin { color: var(--gold); }
+    .party-reveal-row.is-penalty { border-color: rgba(255, 77, 90, 0.65); background: rgba(255, 77, 90, 0.13); }
+    .party-reveal-row.is-twin { border-color: var(--gold); background: rgba(255, 213, 79, 0.14); }
+    .party-reveal-status.penalty { color: var(--red); }
+    .party-reveal-status.twin { color: var(--gold); }
+    .party-kick-btn {
+      background: rgba(255, 77, 90, 0.15); border: 1px solid rgba(255, 77, 90, 0.5);
+      color: var(--red); border-radius: 99px; width: 20px; height: 20px;
+      font-size: 11px; font-weight: 900; line-height: 1; cursor: pointer; padding: 0;
+    }
+    .party-kick-btn:hover { background: rgba(255, 77, 90, 0.35); }
 
     .party-reveal-total {
       font-size: 11px;
@@ -2345,8 +2357,9 @@
         <div class="party-rules-card">
           <strong>🎮 חוקי תחרות החברים (עד 15 שחקנים במקביל):</strong><br />
           • תשובה נכונה <strong>ייחודית בחדר</strong> (גם נפוצה!): <strong style="color:var(--lime);">100 נק׳</strong><br />
-          • <strong>התנגשות זוגית</strong> (בדיוק 2 כתבו אותה): <strong style="color:var(--red);">0 נק׳ לשניהם 💥</strong><br />
-          • <strong>3 שחקנים</strong> אותו דבר: <strong style="color:var(--coral-alt);">60 נק׳</strong> • <strong>4 שחקנים</strong>: <strong style="color:var(--coral-alt);">48 נק׳</strong> • <strong>5+</strong>: <strong style="color:var(--coral-alt);">40 נק׳</strong>
+          • <strong>בחדר של עד 5:</strong> בדיוק 2 אותו דבר = <strong style="color:var(--red);">0 💥</strong> • 3 אותו דבר = <strong style="color:var(--red);">‎-50</strong> • 4 אותו דבר = <strong style="color:var(--red);">‎-75</strong> • כל ה־5 אותו דבר = <strong style="color:var(--gold);">‎+1000 לכולם, מוחות תאומים! 🧠✨</strong><br />
+          • <strong>בחדר של יותר מ־5:</strong> בדיוק 2 אותו דבר = <strong style="color:var(--red);">פסילה בסיבוב, 0 💥</strong> • 3 ומעלה אותו דבר = יורדים 10 נק׳ על כל שחקן נוסף שענה כמוכם (3 = 80, 4 = 70...)<br />
+          • הניקוד המצטבר אף פעם לא יורד מתחת ל־0.
         </div>
 
         <!-- Create New Room -->
@@ -2397,6 +2410,9 @@
           <button id="btn-party-copy-link" type="button" class="btn btn-secondary" style="font-size:13px;padding:8px 10px;color:var(--lime);border-color:rgba(180,248,42,0.35);">
             📤 העתק קישור ישיר להזמנה
           </button>
+          <button id="btn-party-whatsapp-link" type="button" class="btn btn-secondary" style="font-size:13px;padding:8px 10px;color:#25d366;border-color:rgba(37,211,102,0.45);">
+            💬 שתף הזמנה בוואטסאפ
+          </button>
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:9px;padding:12px;">
@@ -2408,7 +2424,7 @@
         </div>
 
         <div class="party-rules-card">
-          <strong>תזכורת ניקוד בחדר:</strong> ייחודי = <strong>100</strong> • זוג מתנגש = <strong>0</strong> • שלישייה = <strong>60</strong> • רביעייה = <strong>48</strong> • 5+ = <strong>40</strong>
+          <strong>תזכורת ניקוד:</strong> ייחודי = <strong>100</strong> • עד 5 בחדר: זוג = <strong>0</strong>, שלישייה = <strong>‎-50</strong>, רביעייה = <strong>‎-75</strong>, כל החמישה = <strong>‎+1000 מוחות תאומים 🧠</strong> • מעל 5 בחדר: זוג = <strong>פסילה 0</strong>, 3+ = <strong>‎-10 על כל שחקן נוסף כמוכם</strong> • המצטבר לא יורד מתחת ל־0
         </div>
 
         <button id="btn-party-start-game" type="button" class="btn btn-primary hidden">
@@ -2521,6 +2537,9 @@
         <button id="btn-party-share-podium" type="button" class="btn btn-coral">
           📤 שתף תוצאות הפודיום
         </button>
+        <button id="btn-party-whatsapp-podium" type="button" class="btn btn-secondary" style="color:#25d366;border-color:rgba(37,211,102,0.45);">
+          💬 שתף תוצאות בוואטסאפ
+        </button>
         <div class="btn-row-2">
           <button id="btn-party-play-again" type="button" class="btn btn-primary hidden" style="font-size:14px;">
             🔄 משחק חדש בחדר
@@ -2609,6 +2628,20 @@
       playError() {
         this.playTone(190, 0.26, 'sawtooth', 0.09, 0, 135);
         this.playTone(150, 0.28, 'sawtooth', 0.08, 0.12, 110);
+      }
+
+      playCollision() {
+        // Distinct clash: two detuned descending tones colliding, then a low thud
+        this.playTone(392, 0.22, 'square', 0.1, 0, 196);
+        this.playTone(415, 0.22, 'square', 0.1, 0.02, 207);
+        this.playTone(98, 0.32, 'sine', 0.16, 0.16, 65);
+      }
+
+      playTwinMinds() {
+        const notes = [523.25, 659.25, 783.99, 1046.5, 783.99, 1046.5, 1318.5, 1568];
+        notes.forEach((n, i) => {
+          this.playTone(n, 0.3, 'triangle', 0.14, i * 0.09);
+        });
       }
     }
 
@@ -11106,10 +11139,14 @@
     /* =========================================================================
        14. LIVE PARTY MODE (MULTIPLAYER OVER FIREBASE REST, UP TO 15 PLAYERS)
        ========================================================================= */
-    // Penalty constant X for repeated valid answers in a Party room:
-    // 1 player: 100 | 2 players (collision): 0 | 3 players: 100 - X (60)
-    // 4 players: round(100 - X*1.3) (48) | 5+ players: max(10, round(100 - X*1.5)) (40)
-    const X = 40;
+    // Party scoring depends on room size at scoring time:
+    // Unique valid answer: +100 (any room size).
+    // Room of <=5 participants, identical valid answers:
+    //   2 -> 0 | 3 -> -50 | 4 -> -75 | 5 -> +1000 each ("twin minds")
+    // Room of >5 participants:
+    //   2 -> disqualified for the round (0)
+    //   3+ -> max(0, 100 - 10 * (groupSize - 1))
+    // Accumulated total is clamped at 0 (never negative).
     const PARTY_MAX_PLAYERS = 15;
     const PARTY_POLL_MS = 1500;
     const PARTY_ROUND_DURATION_SEC = 15;
@@ -11207,28 +11244,49 @@
       return await res.json();
     }
 
-    // Special Party Scoring Formula (solely based on correctness + room duplicate count)
-    function calculatePartyScore(isValid, duplicateCount) {
+    // Party scoring: depends on duplicate group size AND participant count.
+    function calculatePartyScore(isValid, duplicateCount, participantCount) {
       if (!isValid || duplicateCount <= 0) {
         return { score: 0, kind: 'wrong', statusLabel: 'תשובה שגויה ❌' };
       }
       if (duplicateCount === 1) {
         return { score: 100, kind: 'unique', statusLabel: 'ייחודי בחדר! 100 נק׳ 🌟' };
       }
+      const smallRoom = (Number(participantCount) || 0) <= 5;
+      if (smallRoom) {
+        if (duplicateCount === 2) {
+          return { score: 0, kind: 'collision', statusLabel: 'התנגשות זוגית! 0 נק׳ 💥' };
+        }
+        if (duplicateCount === 3) {
+          return { score: -50, kind: 'penalty', statusLabel: 'שלישייה זהה! ‎-50 נק׳ 💥' };
+        }
+        if (duplicateCount === 4) {
+          return { score: -75, kind: 'penalty', statusLabel: 'רביעייה זהה! ‎-75 נק׳ 💥' };
+        }
+        // All five participants gave the same valid answer: twin minds bonus
+        return { score: 1000, kind: 'twin', statusLabel: 'מוחות תאומים! כל החמישה אותו דבר 🧠✨ ‎+1000' };
+      }
+      // Big room (>5 participants)
       if (duplicateCount === 2) {
-        return { score: 0, kind: 'collision', statusLabel: 'התנגשות זוגית! 0 נק׳ 💥' };
+        return { score: 0, kind: 'disqualified', statusLabel: 'התנגשות זוגית — פסילה בסיבוב! 0 נק׳ 💥' };
       }
-      if (duplicateCount === 3) {
-        const score = Math.max(10, Math.round(100 - X)); // 60
-        return { score, kind: 'repeat', statusLabel: `חזרה של 3 שחקנים (${score} נק׳)` };
-      }
-      if (duplicateCount === 4) {
-        const score = Math.max(10, Math.round(100 - (X * 1.3))); // 48
-        return { score, kind: 'repeat', statusLabel: `חזרה של 4 שחקנים (${score} נק׳)` };
-      }
-      // 5 or more players
-      const score = Math.max(10, Math.round(100 - (X * 1.5))); // 40 (min 10)
-      return { score, kind: 'repeat', statusLabel: `חזרה של ${duplicateCount} שחקנים (${score} נק׳)` };
+      const score = Math.max(0, 100 - 10 * (duplicateCount - 1));
+      return { score, kind: 'repeat', statusLabel: `${duplicateCount} שחקנים אותו דבר (${score} נק׳)` };
+    }
+
+    // Grouping key for collision detection: normalized canonical, spaceless,
+    // with ktiv male/haser skeleton so spelling variants (פינגווין/פינגוין) collide.
+    function partyAnswerGroupKey(ans) {
+      const base = (ans && (ans.normKey || HebrewTextNormalizer.normalizeHebrew(ans.canonical || ans.raw))) || '';
+      const spaceless = base.replace(/\s+/g, '');
+      if (!spaceless) return '';
+      const skeleton = HebrewTextNormalizer.toKtivSkeleton(spaceless);
+      if (skeleton.length >= 3) return skeleton;
+      // Words like קיווי/קיוי collapse to a 1-letter skeleton; anchor with
+      // first+last letters so spelling variants still collide safely.
+      if (spaceless.length >= 4) return `${skeleton}|${spaceless[0]}${spaceless[spaceless.length - 1]}`;
+      // Keep very short answers exact to avoid false collisions
+      return spaceless;
     }
 
     function showPartySubView(viewName) {
@@ -11391,6 +11449,11 @@
         const players = roomData.players || {};
         const alreadyIn = !!players[myPid];
 
+        if (!alreadyIn && roomData.blocked && roomData.blocked[myPid]) {
+          showToast('הוסרת מהחדר על ידי המארח, אי אפשר להצטרף אליו שוב.');
+          return;
+        }
+
         if (!alreadyIn && Object.keys(players).length >= PARTY_MAX_PLAYERS) {
           showToast(`החדר #${code} מלא (מקסימום ${PARTY_MAX_PLAYERS} שחקנים).`);
           return;
@@ -11453,6 +11516,14 @@
         const fresh = await partyFbRequest(`rooms/${party.roomCode}`, 'GET');
         if (!fresh || typeof fresh !== 'object') {
           showToast('החדר נסגר.');
+          leavePartyRoom(false);
+          return;
+        }
+        // Kicked detection: I was in the room, now I am not, game not finished
+        const myPid = getPartyPlayerId();
+        const stillIn = !!(fresh.players && fresh.players[myPid]);
+        if (!stillIn && fresh.status !== 'finished') {
+          showToast('הוסרת מהחדר על ידי המארח.');
           leavePartyRoom(false);
           return;
         }
@@ -11525,6 +11596,21 @@
       }
     }
 
+    async function kickPartyPlayer(targetPid, targetName) {
+      const room = party.room;
+      if (!room || !party.roomCode || !isPartyHost(room)) return;
+      if (!targetPid || targetPid === getPartyPlayerId()) return;
+      if (!window.confirm(`להסיר את ${targetName || 'השחקן'} מהחדר?`)) return;
+      try {
+        await partyFbRequest(`rooms/${party.roomCode}/blocked/${targetPid}`, 'PUT', true);
+        await partyFbRequest(`rooms/${party.roomCode}/players/${targetPid}`, 'DELETE');
+        showToast(`🚫 ${targetName || 'השחקן'} הוסר מהחדר.`);
+        await pollPartyRoom();
+      } catch (e) {
+        showToast('שגיאה בהסרת השחקן. נסה שוב.');
+      }
+    }
+
     function renderPartyLobby(room, totalRounds, myPid) {
       showPartySubView('lobby');
       const players = getSortedPartyPlayers(room);
@@ -11533,16 +11619,24 @@
       document.getElementById('party-lobby-count').textContent = `${players.length}/${PARTY_MAX_PLAYERS}`;
       const linkEl = document.getElementById('party-lobby-direct-link');
       if (linkEl) linkEl.textContent = `?room=${party.roomCode}`;
+      const iAmHost = isPartyHost(room);
       document.getElementById('party-lobby-players').innerHTML = players.map(p => {
         const isHostChip = p.id === room.host;
         const isMeChip = p.id === myPid;
+        const kickBtn = (iAmHost && !isMeChip)
+          ? `<button type="button" class="party-kick-btn" data-kick-pid="${escapePartyHtml(p.id)}" data-kick-name="${escapePartyHtml(p.name)}" title="הסר מהחדר">✕</button>`
+          : '';
         return `
           <div class="party-player-chip ${isHostChip ? 'is-host' : ''} ${isMeChip ? 'is-me' : ''}">
             <span>${getClimberSvg(p.suit || 'default', 20)}</span>
             <span>${escapePartyHtml(p.name)}${isMeChip ? ' (אני)' : ''}</span>
             ${isHostChip ? '<span title="מארח">👑</span>' : ''}
+            ${kickBtn}
           </div>`;
       }).join('');
+      document.querySelectorAll('[data-kick-pid]').forEach(btn => {
+        btn.addEventListener('click', () => kickPartyPlayer(btn.dataset.kickPid, btn.dataset.kickName));
+      });
 
       const host = isPartyHost(room);
       const startBtn = document.getElementById('btn-party-start-game');
@@ -11642,7 +11736,12 @@
         party.revealSoundPlayedForRound = round;
         const myEntry = (res.entries || []).find(e => e.playerId === myPid);
         if (myEntry) {
-          if (myEntry.roundScore === 100) {
+          if (myEntry.kind === 'twin') {
+            sfx.playTwinMinds();
+            triggerParticles(40);
+          } else if (myEntry.kind === 'collision' || myEntry.kind === 'penalty' || myEntry.kind === 'disqualified') {
+            sfx.playCollision();
+          } else if (myEntry.roundScore === 100) {
             sfx.playFirst();
             triggerParticles(22);
           } else if (myEntry.roundScore > 0) {
@@ -11655,9 +11754,14 @@
 
       const collEl = document.getElementById('party-collision-summary');
       if (res.collisions && res.collisions.length > 0) {
-        collEl.innerHTML = res.collisions.map(c =>
-          `💥 התנגשות זוגית על "${escapePartyHtml(c.word)}" (${c.names.map(escapePartyHtml).join(' ו־')}) — 0 נק׳ לשניהם!`
-        ).join('<br />');
+        collEl.innerHTML = res.collisions.map(c => {
+          const names = c.names.map(escapePartyHtml).join(' ו־');
+          const word = escapePartyHtml(c.word);
+          if (c.kind === 'twin') return `🧠✨ מוחות תאומים על "${word}" (${names}) — ‎+1000 לכולם!`;
+          if (c.kind === 'penalty') return `💥 ${c.count} שחקנים על "${word}" (${names}) — ${c.score} נק׳ לכל אחד!`;
+          if (c.kind === 'disqualified') return `💥 התנגשות זוגית על "${word}" (${names}) — פסילה בסיבוב, 0 נק׳!`;
+          return `💥 התנגשות זוגית על "${word}" (${names}) — 0 נק׳ לשניהם!`;
+        }).join('<br />');
         collEl.classList.remove('hidden');
       } else {
         collEl.classList.add('hidden');
@@ -11665,14 +11769,24 @@
 
       document.getElementById('party-reveal-list').innerHTML = (res.entries || []).map(e => {
         const isMe = e.playerId === myPid;
-        const rowCls = e.kind === 'unique' ? 'is-unique' : (e.kind === 'collision' ? 'is-collision' : '');
-        const ptsCls = e.roundScore === 0 ? 'zero' : (e.roundScore < 100 ? 'partial' : '');
-        const statusCls = e.kind === 'unique' ? 'unique' : (e.kind === 'collision' ? 'collision' : (e.kind === 'repeat' ? 'repeat' : ''));
+        const rowCls = e.kind === 'unique' ? 'is-unique'
+          : (e.kind === 'twin' ? 'is-twin'
+          : (e.kind === 'penalty' ? 'is-penalty'
+          : ((e.kind === 'collision' || e.kind === 'disqualified') ? 'is-collision' : '')));
+        const ptsCls = e.kind === 'twin' ? 'twin'
+          : (e.roundScore < 0 ? 'negative'
+          : (e.roundScore === 0 ? 'zero' : (e.roundScore < 100 ? 'partial' : '')));
+        const statusCls = e.kind === 'unique' ? 'unique'
+          : (e.kind === 'twin' ? 'twin'
+          : (e.kind === 'penalty' ? 'penalty'
+          : ((e.kind === 'collision' || e.kind === 'disqualified') ? 'collision'
+          : (e.kind === 'repeat' ? 'repeat' : ''))));
+        const signedPts = e.roundScore > 0 ? `+${e.roundScore}` : `${e.roundScore}`;
         const wordDisplay = e.timeout
           ? '⏳ נגמר הזמן'
           : (e.raw ? `"${escapePartyHtml(e.raw)}"${(e.valid && e.canonical && e.canonical !== e.raw) ? ` (${escapePartyHtml(e.canonical)})` : ''}` : 'לא נשלחה תשובה');
         const countPill = (e.valid && e.dupCount)
-          ? `<span class="data-badge ${e.dupCount === 2 ? 'invalid' : ''}" style="margin-right:6px;">×${e.dupCount}</span>`
+          ? `<span class="data-badge ${(e.kind === 'collision' || e.kind === 'penalty' || e.kind === 'disqualified') ? 'invalid' : ''}" style="margin-right:6px;">×${e.dupCount}</span>`
           : '';
 
         return `
@@ -11683,7 +11797,7 @@
               <div class="party-reveal-status ${statusCls}">${escapePartyHtml(e.statusLabel)}</div>
             </div>
             <div class="party-reveal-scores">
-              <div class="party-reveal-pts ${ptsCls}">+${e.roundScore}</div>
+              <div class="party-reveal-pts ${ptsCls}">${signedPts}</div>
               <div class="party-reveal-total">סה״כ ${e.totalScore}</div>
             </div>
           </div>`;
@@ -11893,13 +12007,14 @@
       const players = getSortedPartyPlayers(room);
       const roundAnswers = (room.answers && room.answers[round]) || {};
 
-      // Group valid answers by normalized spaceless spelling key
+      const participantCount = players.length;
+
+      // Group valid answers by skeleton key (spelling variants collide)
       const groups = {};
       players.forEach(p => {
         const ans = roundAnswers[p.id];
         if (ans && ans.valid) {
-          const baseKey = ans.normKey || HebrewTextNormalizer.normalizeHebrew(ans.canonical || ans.raw);
-          const k = baseKey ? baseKey.replace(/\s+/g, '') : '';
+          const k = partyAnswerGroupKey(ans);
           if (k) {
             if (!groups[k]) groups[k] = { word: ans.canonical || ans.raw, playerIds: [], names: [] };
             groups[k].playerIds.push(p.id);
@@ -11910,8 +12025,11 @@
 
       const collisions = [];
       Object.values(groups).forEach(g => {
-        if (g.playerIds.length === 2) {
-          collisions.push({ word: g.word, names: g.names });
+        if (g.playerIds.length >= 2) {
+          const calc = calculatePartyScore(true, g.playerIds.length, participantCount);
+          if (calc.kind === 'collision' || calc.kind === 'penalty' || calc.kind === 'disqualified' || calc.kind === 'twin') {
+            collisions.push({ word: g.word, names: g.names, count: g.playerIds.length, kind: calc.kind, score: calc.score });
+          }
         }
       });
 
@@ -11938,10 +12056,9 @@
             kind = 'wrong';
             statusLabel = 'נגמר הזמן ⏳ (0 נק׳)';
           } else if (valid) {
-            const baseKey = ans.normKey || HebrewTextNormalizer.normalizeHebrew(canonical || raw);
-            const k = baseKey ? baseKey.replace(/\s+/g, '') : '';
+            const k = partyAnswerGroupKey(ans);
             dupCount = (groups[k] && groups[k].playerIds.length) || 1;
-            const calc = calculatePartyScore(true, dupCount);
+            const calc = calculatePartyScore(true, dupCount, participantCount);
             roundScore = calc.score;
             kind = calc.kind;
             statusLabel = calc.statusLabel;
@@ -11952,7 +12069,7 @@
           }
         }
 
-        const totalScore = prevScore + roundScore;
+        const totalScore = Math.max(0, prevScore + roundScore);
         updatedPlayers[p.id] = { ...p, score: totalScore };
 
         return {
@@ -12137,6 +12254,13 @@
         copyTextToClipboard(msg);
       });
 
+      document.getElementById('btn-party-whatsapp-link').addEventListener('click', () => {
+        if (!party.roomCode) return;
+        const url = buildPartyRoomUrl(party.roomCode);
+        const msg = `👥 בואו לחדר חברים חי ב"קודקוד"!\nקוד החדר: ${party.roomCode}\nכניסה ישירה: ${url}`;
+        window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
+      });
+
       document.getElementById('btn-party-start-game').addEventListener('click', startPartyCompetition);
 
       const pInput = document.getElementById('party-answer-input');
@@ -12160,6 +12284,17 @@
         const medals = ['🥇', '🥈', '🥉', '4.', '5.'];
         const lines = standings.map((p, i) => `${medals[i]} ${p.name} — ${p.score || 0} נק׳`).join('\n');
         copyTextToClipboard(`🏆 תוצאות חדר חברים חי #${party.roomCode} ב"קודקוד":\n${lines}`);
+      });
+
+      document.getElementById('btn-party-whatsapp-podium').addEventListener('click', () => {
+        if (!party.room) return;
+        const standings = Object.values(party.room.players || {})
+          .sort((a, b) => (b.score || 0) - (a.score || 0))
+          .slice(0, 5);
+        const medals = ['🥇', '🥈', '🥉', '4.', '5.'];
+        const lines = standings.map((p, i) => `${medals[i]} ${p.name} — ${p.score || 0} נק׳`).join('\n');
+        const msg = `🏆 תוצאות חדר חברים חי #${party.roomCode} ב"קודקוד":\n${lines}`;
+        window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
       });
 
       document.getElementById('btn-party-exit-finished').addEventListener('click', () => leavePartyRoom(true));
