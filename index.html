@@ -1195,6 +1195,16 @@
       grid-template-columns: repeat(2, 1fr);
       gap: 8px;
     }
+    .kpi-grid-3 {
+      grid-template-columns: repeat(3, 1fr);
+    }
+    .kpi-grid-3 .kpi-val {
+      font-size: 26px;
+    }
+    .kpi-grid-3 .kpi-label {
+      font-size: 11px;
+      line-height: 1.3;
+    }
     .kpi-card {
       background: rgba(11, 6, 24, 0.58);
       border: 1px solid var(--border);
@@ -2232,6 +2242,25 @@
       <div class="cloud-status-bar">
         <span id="admin-cloud-status">☁️ מסנכרן מול Firebase...</span>
         <button id="btn-refresh-cloud" type="button" class="mini-btn approve">🔄 רענן מהענן</button>
+      </div>
+
+      <!-- Player analytics: unique devices that played / entered -->
+      <div class="kpi-grid kpi-grid-3">
+        <div class="kpi-card">
+          <span id="kpi-players-today" class="kpi-val">…</span>
+          <span class="kpi-label">שחקנים היום</span>
+        </div>
+        <div class="kpi-card">
+          <span id="kpi-players-month" class="kpi-val" style="color:var(--gold);">…</span>
+          <span class="kpi-label">שחקנים החודש</span>
+        </div>
+        <div class="kpi-card">
+          <span id="kpi-players-total" class="kpi-val" style="color:var(--purple);">…</span>
+          <span class="kpi-label">שחקנים מאז תחילת המדידה</span>
+        </div>
+      </div>
+      <div id="analytics-players-note" style="font-size:12px;color:var(--text-dim);text-align:center;line-height:1.45;">
+        נכנסו היום: … · נכנסו החודש: …
       </div>
 
       <p style="font-size:13px;color:var(--text-dim);line-height:1.45;">
@@ -8999,10 +9028,11 @@
         .slice(0, 64) || 'item';
     }
 
-    async function fbGet(path) {
+    async function fbGet(path, query = '') {
       const base = getFirebaseBase();
       const clean = String(path).replace(/^\/+/, '').replace(/\.json$/, '');
-      const res = await fetch(`${base}/${clean}.json`);
+      const qs = query ? `?${String(query).replace(/^\?/, '')}` : '';
+      const res = await fetch(`${base}/${clean}.json${qs}`);
       if (!res.ok) throw new Error(`Firebase GET ${res.status}`);
       return await res.json();
     }
@@ -9016,6 +9046,18 @@
         body: JSON.stringify(data)
       });
       if (!res.ok) throw new Error(`Firebase PUT ${res.status}`);
+      return await res.json();
+    }
+
+    async function fbPatch(path, data) {
+      const base = getFirebaseBase();
+      const clean = String(path).replace(/^\/+/, '').replace(/\.json$/, '');
+      const res = await fetch(`${base}/${clean}.json`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data)
+      });
+      if (!res.ok) throw new Error(`Firebase PATCH ${res.status}`);
       return await res.json();
     }
 
@@ -9575,6 +9617,128 @@
       }
     }
 
+    /* =========================================================================
+       PLAYER ANALYTICS (anonymous, device-based unique counts)
+       Nodes: analytics/{daily,monthly,enteredDaily,enteredMonthly}/{period}/{deviceId}=true
+              analytics/players/{deviceId}={firstSeen,lastSeen}
+              analytics/meta={startedAt}
+       ========================================================================= */
+    function analyticsDateStr(date = new Date()) {
+      try {
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit'
+        }).formatToParts(date);
+        const get = (t) => (parts.find(x => x.type === t) || {}).value || '';
+        return `${get('year')}-${get('month')}-${get('day')}`;
+      } catch (e) {
+        return getTodayDateStr();
+      }
+    }
+
+    function analyticsMonthStr(date = new Date()) {
+      return analyticsDateStr(date).slice(0, 7);
+    }
+
+    function countAnalyticsKeys(obj) {
+      return (obj && typeof obj === 'object') ? Object.keys(obj).length : 0;
+    }
+
+    const analyticsTrackingInFlight = new Set();
+
+    async function trackEntered() {
+      try {
+        const today = analyticsDateStr();
+        if (localStorage.getItem('kodkod_analytics_entered_day') === today) return;
+        if (analyticsTrackingInFlight.has('entered')) return;
+        analyticsTrackingInFlight.add('entered');
+        const deviceId = getPartyPlayerId();
+        await Promise.all([
+          fbPut(`analytics/enteredDaily/${today}/${deviceId}`, true),
+          fbPut(`analytics/enteredMonthly/${analyticsMonthStr()}/${deviceId}`, true)
+        ]);
+        localStorage.setItem('kodkod_analytics_entered_day', today);
+      } catch (e) {
+        // Analytics must never block or break gameplay.
+      } finally {
+        analyticsTrackingInFlight.delete('entered');
+      }
+    }
+
+    async function trackPlayed() {
+      try {
+        const today = analyticsDateStr();
+        if (localStorage.getItem('kodkod_analytics_played_day') === today) return;
+        if (analyticsTrackingInFlight.has('played')) return;
+        analyticsTrackingInFlight.add('played');
+        const deviceId = getPartyPlayerId();
+        const now = Date.now();
+        const isFirstSeen = !localStorage.getItem('kodkod_analytics_first_seen');
+        const playerPatch = { lastSeen: now };
+        if (isFirstSeen) playerPatch.firstSeen = now;
+        const writes = [
+          fbPut(`analytics/daily/${today}/${deviceId}`, true),
+          fbPut(`analytics/monthly/${analyticsMonthStr()}/${deviceId}`, true),
+          fbPatch(`analytics/players/${deviceId}`, playerPatch)
+        ];
+        if (isFirstSeen) {
+          writes.push((async () => {
+            const startedAt = await fbGet('analytics/meta/startedAt').catch(() => null);
+            if (!startedAt) await fbPut('analytics/meta/startedAt', now);
+          })());
+        }
+        await Promise.all(writes);
+        localStorage.setItem('kodkod_analytics_played_day', today);
+        if (isFirstSeen) localStorage.setItem('kodkod_analytics_first_seen', String(now));
+      } catch (e) {
+        // Analytics must never block or break gameplay.
+      } finally {
+        analyticsTrackingInFlight.delete('played');
+      }
+    }
+
+    async function fetchPlayerAnalytics() {
+      const ids = ['kpi-players-today', 'kpi-players-month', 'kpi-players-total'];
+      const note = document.getElementById('analytics-players-note');
+      ids.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = '…';
+      });
+      if (note) note.textContent = 'נכנסו היום: … · נכנסו החודש: …';
+      try {
+        const today = analyticsDateStr();
+        const month = analyticsMonthStr();
+        const [daily, monthly, players, enteredDaily, enteredMonthly, meta] = await Promise.all([
+          fbGet(`analytics/daily/${today}`, 'shallow=true'),
+          fbGet(`analytics/monthly/${month}`, 'shallow=true'),
+          fbGet('analytics/players', 'shallow=true'),
+          fbGet(`analytics/enteredDaily/${today}`, 'shallow=true'),
+          fbGet(`analytics/enteredMonthly/${month}`, 'shallow=true'),
+          fbGet('analytics/meta')
+        ]);
+        const setVal = (id, v) => {
+          const el = document.getElementById(id);
+          if (el) el.textContent = v.toLocaleString('he-IL');
+        };
+        setVal('kpi-players-today', countAnalyticsKeys(daily));
+        setVal('kpi-players-month', countAnalyticsKeys(monthly));
+        setVal('kpi-players-total', countAnalyticsKeys(players));
+        let noteText = `נכנסו היום: ${countAnalyticsKeys(enteredDaily).toLocaleString('he-IL')} · נכנסו החודש: ${countAnalyticsKeys(enteredMonthly).toLocaleString('he-IL')}`;
+        if (meta && meta.startedAt) {
+          const started = new Date(meta.startedAt).toLocaleDateString('he-IL', {
+            timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric', year: 'numeric'
+          });
+          noteText += ` · המדידה החלה ב־${started}`;
+        }
+        if (note) note.textContent = noteText;
+      } catch (e) {
+        ids.forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.textContent = '—';
+        });
+        if (note) note.textContent = 'לא הצלחנו לטעון נתוני שחקנים מהענן כרגע.';
+      }
+    }
+
     function startClimb({ mode = 'daily', climbId = getClimbIdForDate(), qIndices = null, dailySlotIndex = 0, h2hOpponent = null } = {}) {
       if (!hasValidPlayerName()) {
         openOnboardingModal();
@@ -9583,6 +9747,7 @@
       }
       stopGameTimer();
       sfx.playClimb();
+      trackPlayed();
 
       const count = (mode === 'h2h') ? 5 : 7;
       let chosenIndices = qIndices;
@@ -10604,6 +10769,7 @@
       document.getElementById('input-firebase-url').value = getFirebaseBase();
       document.getElementById('modal-analytics').classList.remove('hidden');
       renderAnalyticsModal();
+      fetchPlayerAnalytics();
       await fetchCloudAll();
       renderAnalyticsModal();
     }
@@ -11015,6 +11181,7 @@
       document.getElementById('admin-login-form').addEventListener('submit', handleAdminLogin);
       document.getElementById('btn-refresh-cloud').addEventListener('click', async () => {
         showToast('🔄 מסנכרן נתונים מהענן...');
+        fetchPlayerAnalytics();
         await fetchCloudAll();
         renderAnalyticsModal();
         showToast('☁️ הנתונים סונכרנו מהענן!');
@@ -11414,6 +11581,7 @@
         };
 
         await partyFbRequest(`rooms/${code}`, 'PUT', roomData);
+        trackPlayed();
         enterActivePartyRoom(code, roomData);
         sfx.playClimb();
         showToast(`🎉 נפתח חדר #${code}! שתף את הקוד או הקישור עם החברים.`);
@@ -11471,6 +11639,7 @@
         if (!roomData.players) roomData.players = {};
         roomData.players[myPid] = myPlayerObj;
 
+        trackPlayed();
         enterActivePartyRoom(code, roomData);
         sfx.playRare();
         showToast(`✅ הצטרפת לחדר #${code}!`);
@@ -12326,6 +12495,8 @@
       updateTodayView();
       updateMidnightCountdown();
       setInterval(updateMidnightCountdown, 1000);
+
+      trackEntered();
 
       // Sync cloud stats, approved words & daily leaderboard
       fetchCloudAll();
