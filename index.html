@@ -9150,6 +9150,22 @@
       } catch (e) {}
     }
 
+    async function pushApprovedWordToCloud(qId, word) {
+      // Checker-approved (Wikipedia/Gemini) words go straight to /approved so
+      // every player/device gets them from the bank next time. Fail-silent.
+      try {
+        const cleanWord = String(word || '').trim().slice(0, 40);
+        if (cleanWord.length < 2) return;
+        const normKey = encodeFirebaseKey(HebrewTextNormalizer.normalizeHebrew(cleanWord) || cleanWord);
+        if (cloudApproved[qId] && cloudApproved[qId][normKey] === cleanWord) return;
+        await fbPut(`approved/${qId}/${normKey}`, cleanWord);
+        if (!cloudApproved[qId]) cloudApproved[qId] = {};
+        cloudApproved[qId][normKey] = cleanWord;
+        fbDelete(`pending/${qId}/${encodeFirebaseKey(cleanWord)}`).catch(() => {});
+        if (cloudPending[qId]) delete cloudPending[qId][encodeFirebaseKey(cleanWord)];
+      } catch (e) {}
+    }
+
     /* =========================================================================
        6. VECTOR CLIMBER AVATARS, BACKGROUND & UI HELPERS
        ========================================================================= */
@@ -9430,7 +9446,6 @@
     async function verifyWithWikipedia(q, rawInput) {
       const clean = String(rawInput || '').trim();
       if (clean.length < 2) return { valid: false };
-      if (!Array.isArray(q.validationKeywords) || q.validationKeywords.length === 0) return { valid: false };
 
       if (q.requiredLetter) {
         const norm = HebrewTextNormalizer.normalizeHebrew(clean);
@@ -9439,47 +9454,121 @@
         if (!okLetter) return { valid: false };
       }
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4500);
-      try {
-        const url = `https://he.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1&prop=extracts&exintro&explaintext&titles=${encodeURIComponent(clean)}`;
-        const res = await fetch(url, { signal: controller.signal });
-        clearTimeout(timeoutId);
-        if (!res.ok) return { valid: false };
-        const data = await res.json();
-        const pages = data && data.query && data.query.pages;
-        if (!pages) return { valid: false };
-        const page = Object.values(pages)[0];
-        if (!page || page.missing !== undefined || !page.extract) return { valid: false };
+      const keywords = (Array.isArray(q.validationKeywords) && q.validationKeywords.length > 0)
+        ? q.validationKeywords
+        : [];
+      const deadline = Date.now() + 6000;
 
-        const title = String(page.title || clean).replace(/\s*\([^)]*\)\s*/g, '').trim();
-        const extract = String(page.extract || '').slice(0, 700);
-        if (extract.includes('האם התכוונתם ל')) return { valid: false };
-
-        if (q.requiredLetter) {
-          const normTitle = HebrewTextNormalizer.normalizeHebrew(title);
-          const okTitle = normTitle.startsWith(q.requiredLetter) || HebrewTextNormalizer.stripDefiniteArticle(normTitle).startsWith(q.requiredLetter);
-          if (!okTitle) return { valid: false };
-        }
-
-        const matched = q.validationKeywords.some(kw => extract.includes(kw));
-        if (matched) {
-          if (!q.validRare.includes(title)) q.validRare.push(title);
-          if (!Array.isArray(state.learnedAnswers[q.id])) state.learnedAnswers[q.id] = [];
-          if (!state.learnedAnswers[q.id].includes(title)) {
-            state.learnedAnswers[q.id].push(title);
-            saveState();
+      const fetchWiki = async (params) => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 300) return null;
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), remaining);
+          try {
+            const url = `https://he.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1&prop=extracts|categories&exintro&explaintext&cllimit=50&${params}`;
+            const res = await fetch(url, { signal: controller.signal });
+            if (!res.ok) throw new Error('wiki http ' + res.status);
+            const data = await res.json();
+            const pages = data && data.query && data.query.pages;
+            return pages ? Object.values(pages) : null;
+          } catch (e) {
+            if (attempt === 0 && deadline - Date.now() > 1200) {
+              await new Promise(r => setTimeout(r, 400));
+              continue;
+            }
+            return null;
+          } finally {
+            clearTimeout(timeoutId);
           }
-          return { valid: true, canonical: title, source: 'wiki' };
         }
-      } catch (e) {
-        clearTimeout(timeoutId);
-      }
+        return null;
+      };
+
+      const normAnswer = HebrewTextNormalizer.normalizeHebrew(clean);
+      const answerVariants = new Set([normAnswer, HebrewTextNormalizer.stripDefiniteArticle(normAnswer)]);
+      HebrewTextNormalizer.expandHebrewInflections(normAnswer).forEach(f => answerVariants.add(f));
+      HebrewTextNormalizer.expandHebrewInflections(HebrewTextNormalizer.stripDefiniteArticle(normAnswer)).forEach(f => answerVariants.add(f));
+
+      const titleMatchesAnswer = (title) => {
+        const normTitle = HebrewTextNormalizer.normalizeHebrew(title);
+        const bareTitle = HebrewTextNormalizer.stripDefiniteArticle(normTitle);
+        for (const v of answerVariants) {
+          if (!v) continue;
+          if (normTitle === v || bareTitle === v) return true;
+          if (HebrewTextNormalizer.toKtivSkeleton(normTitle) === HebrewTextNormalizer.toKtivSkeleton(v)) return true;
+          if (HebrewTextNormalizer.toKtivSkeleton(bareTitle) === HebrewTextNormalizer.toKtivSkeleton(v)) return true;
+          if (v.length >= 5 && HebrewTextNormalizer.levenshtein(bareTitle, v) <= 1) return true;
+        }
+        return false;
+      };
+
+      const evaluatePages = (pages, requireTitleMatch) => {
+        if (!Array.isArray(pages)) return null;
+        for (const page of pages) {
+          if (!page || page.missing !== undefined || !page.extract) continue;
+          const title = String(page.title || clean).replace(/\s*\([^)]*\)\s*/g, '').trim();
+          const extract = String(page.extract || '');
+          const categories = Array.isArray(page.categories)
+            ? page.categories.map(c => String(c.title || '').replace(/^קטגוריה:/, '')).join(' | ')
+            : '';
+          if (extract.includes('האם התכוונתם ל') || categories.includes('פירושונים')) continue;
+          if (requireTitleMatch && !titleMatchesAnswer(title)) continue;
+          if (q.requiredLetter) {
+            const normTitle = HebrewTextNormalizer.normalizeHebrew(title);
+            const okTitle = normTitle.startsWith(q.requiredLetter) || HebrewTextNormalizer.stripDefiniteArticle(normTitle).startsWith(q.requiredLetter);
+            if (!okTitle) continue;
+          }
+          if (keywords.length === 0) {
+            // No keywords defined: a real, non-disambiguation article whose
+            // title matches the answer is enough.
+            if (titleMatchesAnswer(title)) return title;
+            continue;
+          }
+          // Normalize final letters etc. so keyword "עוף" matches "עופות" in the extract.
+          // Drop overly generic keywords ("מין של"/"סוג של") when specific ones exist,
+          // otherwise almost any species article passes any animal question.
+          const specificKeywords = keywords.filter(kw => kw !== 'מין של' && kw !== 'סוג של');
+          const effectiveKeywords = specificKeywords.length > 0 ? specificKeywords : keywords;
+          const haystack = HebrewTextNormalizer.normalizeHebrew(`${title} ${extract.slice(0, 2500)} ${categories}`);
+          if (effectiveKeywords.some(kw => haystack.includes(HebrewTextNormalizer.normalizeHebrew(kw)))) return title;
+        }
+        return null;
+      };
+
+      const approve = (title) => {
+        if (!Array.isArray(q.validRare)) q.validRare = [];
+        if (!q.validRare.includes(title)) q.validRare.push(title);
+        if (!Array.isArray(state.learnedAnswers[q.id])) state.learnedAnswers[q.id] = [];
+        if (!state.learnedAnswers[q.id].includes(title)) {
+          state.learnedAnswers[q.id].push(title);
+          saveState();
+        }
+        pushApprovedWordToCloud(q.id, title);
+        return { valid: true, canonical: title, source: 'wiki' };
+      };
+
+      // 1. Exact-title lookup, including spelling/inflection variants
+      const titleCandidates = Array.from(new Set([
+        clean,
+        ...Array.from(answerVariants).filter(v => v && v.length >= 2)
+      ])).slice(0, 5);
+      let pages = await fetchWiki(`titles=${titleCandidates.map(encodeURIComponent).join('|')}`);
+      let approvedTitle = evaluatePages(pages, false);
+      if (approvedTitle) return approve(approvedTitle);
+
+      // 2. Search fallback: spelling variants / plurals / different article names
+      pages = await fetchWiki(`generator=search&gsrsearch=${encodeURIComponent(clean)}&gsrlimit=5&gsrnamespace=0`);
+      approvedTitle = evaluatePages(pages, true);
+      if (approvedTitle) return approve(approvedTitle);
+
       return { valid: false };
     }
 
     async function verifyWithGemini(q, rawInput) {
       if (!state.aiJudgeEnabled || !state.geminiKey) return { valid: false };
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(state.geminiKey)}`;
         const prompt = `אתה שופט קפדני למשחק טריוויה בעברית.
@@ -9490,6 +9579,7 @@
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: { responseMimeType: 'application/json', temperature: 0 }
@@ -9501,15 +9591,19 @@
         const parsed = JSON.parse(text);
         if (parsed && parsed.valid === true) {
           const canonical = String(parsed.canonical || rawInput).trim();
+          if (!Array.isArray(q.validRare)) q.validRare = [];
           if (!q.validRare.includes(canonical)) q.validRare.push(canonical);
           if (!Array.isArray(state.aiVerified[q.id])) state.aiVerified[q.id] = [];
           if (!state.aiVerified[q.id].includes(canonical)) {
             state.aiVerified[q.id].push(canonical);
             saveState();
           }
+          pushApprovedWordToCloud(q.id, canonical);
           return { valid: true, canonical, source: 'gemini' };
         }
-      } catch (e) {}
+      } catch (e) {} finally {
+        clearTimeout(timeoutId);
+      }
       return { valid: false };
     }
 
@@ -12113,6 +12207,16 @@
         if (wikiRes.valid) {
           evalRes = { valid: true, canonical: wikiRes.canonical };
           wikiVerified = true;
+        } else if (state.aiJudgeEnabled && state.geminiKey) {
+          const aiRes = await verifyWithGemini(q, raw);
+          if (aiRes.valid) {
+            evalRes = { valid: true, canonical: aiRes.canonical };
+            wikiVerified = true;
+          }
+        }
+        if (!evalRes.valid && raw.trim().length >= 2) {
+          // Same pending-review queue as solo, so the word can be approved for everyone
+          pushPendingWordToCloud(q.id, raw.trim());
         }
       }
 
@@ -12126,6 +12230,7 @@
         normKey,
         valid: !!evalRes.valid,
         wikiVerified,
+        pendingReview: !evalRes.valid,
         timeout: false,
         submittedAt: Date.now()
       };
@@ -12234,7 +12339,9 @@
           } else {
             roundScore = 0;
             kind = 'wrong';
-            statusLabel = 'תשובה שגויה ❌ (0 נק׳)';
+            statusLabel = ans.pendingReview
+              ? 'לא אושרה בבדיקה — נשלחה לבדיקת צוות 🔍 (0 נק׳)'
+              : 'תשובה שגויה ❌ (0 נק׳)';
           }
         }
 
