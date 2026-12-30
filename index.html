@@ -2325,6 +2325,18 @@
         <div id="analytics-pending-list" class="data-list"></div>
       </div>
 
+      <!-- Checker-approved answers awaiting owner verification -->
+      <div class="data-section">
+        <div class="data-section-title">
+          <span>🔍 תשובות שהבודק אישר — לבדיקה</span>
+          <span id="review-count-badge" class="data-badge learned">0</span>
+        </div>
+        <p style="font-size:12px;color:var(--text-dim);line-height:1.45;margin:0 0 8px;">
+          תשובות אלה כבר אושרו אוטומטית ופעילות לכולם. ✅ משאיר אותן בבנק, ❌ מסיר וחוסם אותן לצמיתות לשאלה זו.
+        </p>
+        <div id="analytics-review-list" class="data-list"></div>
+      </div>
+
       <!-- Per-Question Live Trends -->
       <div class="data-section">
         <div class="data-section-title">
@@ -8952,6 +8964,9 @@
     let cloudStats = {};      // /stats/{qId}/{answer}: count
     let cloudApproved = {};   // /approved/{qId}/{normKey}: canonicalWord
     let cloudPending = {};    // /pending/{qId}/{wordKey}: { word, count, ... }
+    let cloudReview = {};     // /review/{qId}/{normKey}: { word, qId, source, count, status, lastSeen }
+    let cloudBlockedAnswers = {}; // /blockedAnswers/{qId}/{normKey}: true
+    let blockedAnswersLoadedAt = 0;
     let cloudConnected = false;
 
     const game = {
@@ -9075,14 +9090,19 @@
 
     async function fetchCloudAll() {
       try {
-        const [statsData, approvedData, pendingData] = await Promise.all([
+        const [statsData, approvedData, pendingData, reviewData, blockedData] = await Promise.all([
           fbGet('stats').catch(() => null),
           fbGet('approved').catch(() => null),
-          fbGet('pending').catch(() => null)
+          fbGet('pending').catch(() => null),
+          fbGet('review').catch(() => null),
+          fbGet('blockedAnswers').catch(() => null)
         ]);
         if (statsData && typeof statsData === 'object') cloudStats = statsData;
         if (approvedData && typeof approvedData === 'object') cloudApproved = approvedData;
         if (pendingData && typeof pendingData === 'object') cloudPending = pendingData;
+        cloudReview = (reviewData && typeof reviewData === 'object') ? reviewData : {};
+        cloudBlockedAnswers = (blockedData && typeof blockedData === 'object') ? blockedData : {};
+        blockedAnswersLoadedAt = Date.now();
         cloudConnected = true;
       } catch (e) {
         cloudConnected = false;
@@ -9154,19 +9174,87 @@
       } catch (e) {}
     }
 
-    async function pushApprovedWordToCloud(qId, word) {
+    function answerNormKey(word) {
+      const cleanWord = String(word || '').trim().slice(0, 40);
+      return encodeFirebaseKey(HebrewTextNormalizer.normalizeHebrew(cleanWord) || cleanWord);
+    }
+
+    // Blocklist check against the in-memory cache. Variants (ה׳ הידיעה,
+    // inflections, כתיב מלא/חסר skeleton) of a blocked canonical also block.
+    function isBlockedAnswerCached(qId, word) {
+      const blocked = cloudBlockedAnswers[qId];
+      if (!blocked || typeof blocked !== 'object') return false;
+      const norm = HebrewTextNormalizer.normalizeHebrew(String(word || '').trim());
+      if (!norm) return false;
+      const variants = new Set([norm, HebrewTextNormalizer.stripDefiniteArticle(norm)]);
+      HebrewTextNormalizer.expandHebrewInflections(norm).forEach(f => variants.add(f));
+      HebrewTextNormalizer.expandHebrewInflections(HebrewTextNormalizer.stripDefiniteArticle(norm)).forEach(f => variants.add(f));
+      const variantKeys = new Set(Array.from(variants).filter(Boolean).map(v => encodeFirebaseKey(v)));
+      const variantSkeletons = new Set(Array.from(variants).filter(Boolean).map(v => HebrewTextNormalizer.toKtivSkeleton(v.replace(/\s+/g, ''))));
+      return Object.keys(blocked).some(key => {
+        if (!blocked[key]) return false;
+        if (variantKeys.has(key)) return true;
+        return variantSkeletons.has(HebrewTextNormalizer.toKtivSkeleton(String(key).replace(/\s+/g, '')));
+      });
+    }
+
+    // Refresh the blocklist for one question if the cache is stale (>5 min).
+    // Fail-open on network error: a known cached block still applies, but a
+    // failed fetch never blocks a legitimate answer.
+    async function ensureBlockedAnswersLoaded(qId) {
+      if (Date.now() - blockedAnswersLoadedAt < 5 * 60 * 1000) return;
+      try {
+        const data = await fbGet(`blockedAnswers/${qId}`, 'shallow=true');
+        cloudBlockedAnswers[qId] = (data && typeof data === 'object') ? data : {};
+        blockedAnswersLoadedAt = Date.now();
+      } catch (e) {
+        blockedAnswersLoadedAt = Date.now() - 4 * 60 * 1000; // retry in ~1 min
+      }
+    }
+
+    async function recordReviewQueueEntry(qId, cleanWord, normKey, source) {
+      // Owner verification queue: checker already approved this answer and it
+      // is live for everyone; the owner later confirms ✅ or removes ❌.
+      try {
+        const cur = await fbGet(`review/${qId}/${normKey}`).catch(() => null);
+        if (cur && cur.status && cur.status !== 'unreviewed') return;
+        if (!cur) {
+          const reviewed = await fbGet(`reviewedAnswers/${qId}/${normKey}`).catch(() => null);
+          if (reviewed) return; // owner already verified ✅ — don't re-queue
+        }
+        const now = Date.now();
+        const payload = {
+          word: cleanWord,
+          qId,
+          source: source || 'checker',
+          count: (cur && typeof cur.count === 'number' ? cur.count : 0) + 1,
+          status: 'unreviewed',
+          firstSeen: (cur && cur.firstSeen) || now,
+          lastSeen: now
+        };
+        await fbPut(`review/${qId}/${normKey}`, payload);
+        if (!cloudReview[qId]) cloudReview[qId] = {};
+        cloudReview[qId][normKey] = payload;
+      } catch (e) {}
+    }
+
+    async function pushApprovedWordToCloud(qId, word, source) {
       // Checker-approved (Wikipedia/Gemini) words go straight to /approved so
-      // every player/device gets them from the bank next time. Fail-silent.
+      // every player/device gets them from the bank next time, and are queued
+      // in /review for owner verification. Fail-silent, non-blocking.
       try {
         const cleanWord = String(word || '').trim().slice(0, 40);
         if (cleanWord.length < 2) return;
-        const normKey = encodeFirebaseKey(HebrewTextNormalizer.normalizeHebrew(cleanWord) || cleanWord);
-        if (cloudApproved[qId] && cloudApproved[qId][normKey] === cleanWord) return;
-        await fbPut(`approved/${qId}/${normKey}`, cleanWord);
-        if (!cloudApproved[qId]) cloudApproved[qId] = {};
-        cloudApproved[qId][normKey] = cleanWord;
-        fbDelete(`pending/${qId}/${encodeFirebaseKey(cleanWord)}`).catch(() => {});
-        if (cloudPending[qId]) delete cloudPending[qId][encodeFirebaseKey(cleanWord)];
+        if (isBlockedAnswerCached(qId, cleanWord)) return;
+        const normKey = answerNormKey(cleanWord);
+        if (!(cloudApproved[qId] && cloudApproved[qId][normKey] === cleanWord)) {
+          await fbPut(`approved/${qId}/${normKey}`, cleanWord);
+          if (!cloudApproved[qId]) cloudApproved[qId] = {};
+          cloudApproved[qId][normKey] = cleanWord;
+          fbDelete(`pending/${qId}/${encodeFirebaseKey(cleanWord)}`).catch(() => {});
+          if (cloudPending[qId]) delete cloudPending[qId][encodeFirebaseKey(cleanWord)];
+        }
+        recordReviewQueueEntry(qId, cleanWord, normKey, source);
       } catch (e) {}
     }
 
@@ -9363,6 +9451,8 @@
     function evaluateAnswerLocal(q, rawInput) {
       const trimmed = String(rawInput || '').trim();
       if (trimmed.length < 2) return { valid: false };
+      // Owner-blocked false positives stay invalid even if bank/learned match.
+      if (isBlockedAnswerCached(q.id, trimmed)) return { valid: false, blocked: true };
 
       const opts = {
         prefixes: q.prefixes || [],
@@ -9548,7 +9638,7 @@
           state.learnedAnswers[q.id].push(title);
           saveState();
         }
-        pushApprovedWordToCloud(q.id, title);
+        pushApprovedWordToCloud(q.id, title, 'wikipedia');
         return { valid: true, canonical: title, source: 'wiki' };
       };
 
@@ -9610,7 +9700,7 @@
             state.aiVerified[q.id].push(canonical);
             saveState();
           }
-          pushApprovedWordToCloud(q.id, canonical);
+          pushApprovedWordToCloud(q.id, canonical, 'gemini');
           return { valid: true, canonical, source: 'gemini' };
         }
       } catch (e) {} finally {
@@ -9638,7 +9728,7 @@
         const key = canonical || raw;
         bq.validCounts[key] = (bq.validCounts[key] || 0) + 1;
         incrementCloudStat(q.id, key);
-      } else if (raw && raw.trim().length >= 2) {
+      } else if (raw && raw.trim().length >= 2 && !isBlockedAnswerCached(q.id, raw)) {
         const cleanRaw = raw.trim();
         bq.wrongCounts[cleanRaw] = (bq.wrongCounts[cleanRaw] || 0) + 1;
         const dismissKey = `${q.id}::${cleanRaw}`;
@@ -9994,10 +10084,11 @@
       document.getElementById('btn-submit-answer').disabled = true;
 
       const q = QUESTIONS_BANK[game.qIndices[game.qPos]];
+      await ensureBlockedAnswersLoaded(q.id);
       let result = evaluateAnswerLocal(q, raw);
       let externalSource = null;
 
-      if (!result.valid) {
+      if (!result.valid && !result.blocked) {
         game.aiChecking = true;
         updatePowerupButtons();
         document.getElementById('ai-loading-text').textContent = 'בודק...';
@@ -10943,6 +11034,69 @@
       showToast(`❌ המילה "${word}" נדחתה.`);
     }
 
+    function escapeAdminHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function getReviewQueueList() {
+      const list = [];
+      Object.entries(cloudReview || {}).forEach(([qId, wordsObj]) => {
+        if (!wordsObj || typeof wordsObj !== 'object') return;
+        Object.entries(wordsObj).forEach(([normKey, entry]) => {
+          if (!entry || typeof entry !== 'object') return;
+          if (entry.status && entry.status !== 'unreviewed') return;
+          list.push({
+            qId: entry.qId || qId,
+            normKey,
+            word: entry.word || normKey,
+            source: entry.source || 'checker',
+            count: entry.count || 1,
+            lastSeen: entry.lastSeen || entry.firstSeen || 0
+          });
+        });
+      });
+      return list.sort((a, b) => b.lastSeen - a.lastSeen);
+    }
+
+    async function confirmReviewedWord(qId, word, normKey) {
+      // ✅ Owner verified: keep in /approved, remove from queue, and remember
+      // the verification so the checker does not re-queue it next time.
+      try {
+        await fbPut(`reviewedAnswers/${qId}/${normKey}`, true);
+        await fbDelete(`review/${qId}/${normKey}`).catch(() => {});
+      } catch (e) {}
+      if (cloudReview[qId]) delete cloudReview[qId][normKey];
+      renderAnalyticsModal();
+      showToast(`✅ "${word}" אומתה ונשארת בבנק.`);
+    }
+
+    async function rejectReviewedWord(qId, word, normKey) {
+      // ❌ False positive: remove from bank + queue and blocklist it so the
+      // checker/bank can never approve it again for this question.
+      try {
+        await fbPut(`blockedAnswers/${qId}/${normKey}`, true);
+        await fbDelete(`approved/${qId}/${normKey}`).catch(() => {});
+        await fbDelete(`review/${qId}/${normKey}`).catch(() => {});
+      } catch (e) {}
+      if (!cloudBlockedAnswers[qId]) cloudBlockedAnswers[qId] = {};
+      cloudBlockedAnswers[qId][normKey] = true;
+      blockedAnswersLoadedAt = Date.now();
+      if (cloudApproved[qId]) delete cloudApproved[qId][normKey];
+      if (cloudReview[qId]) delete cloudReview[qId][normKey];
+      const q = QUESTIONS_BANK.find(x => x.id === qId);
+      if (q && Array.isArray(q.validRare)) q.validRare = q.validRare.filter(w => answerNormKey(w) !== normKey);
+      ['learnedAnswers', 'aiVerified'].forEach(store => {
+        if (Array.isArray(state[store][qId])) {
+          state[store][qId] = state[store][qId].filter(w => answerNormKey(w) !== normKey);
+        }
+      });
+      saveState();
+      renderAnalyticsModal();
+      showToast(`❌ "${word}" הוסרה מהבנק ונחסמה לשאלה זו.`);
+    }
+
     function renderAnalyticsModal() {
       const statusEl = document.getElementById('admin-cloud-status');
       statusEl.textContent = cloudConnected
@@ -10999,6 +11153,38 @@
         });
         pendBox.querySelectorAll('[data-reject-q]').forEach(btn => {
           btn.addEventListener('click', () => rejectPendingWord(btn.dataset.rejectQ, decodeURIComponent(btn.dataset.rejectW), decodeURIComponent(btn.dataset.rejectK)));
+        });
+      }
+
+      // Checker-approved review queue (owner verification)
+      const reviewList = getReviewQueueList();
+      document.getElementById('review-count-badge').textContent = reviewList.length;
+      const reviewBox = document.getElementById('analytics-review-list');
+      if (!reviewList.length) {
+        reviewBox.innerHTML = `<div style="font-size:12px;color:var(--text-dim);text-align:center;padding:8px;">אין תשובות שממתינות לבדיקה כרגע.</div>`;
+      } else {
+        const sourceLabel = src => src === 'wikipedia' ? 'ויקיפדיה' : (src === 'gemini' ? 'שופט AI' : 'בודק אוטומטי');
+        reviewBox.innerHTML = reviewList.map(r => {
+          const q = QUESTIONS_BANK.find(x => x.id === r.qId);
+          const when = r.lastSeen ? new Date(r.lastSeen).toLocaleString('he-IL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+          return `
+            <div class="data-row">
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:800;color:#fff;">"${escapeAdminHtml(r.word)}" <span class="data-badge">${r.count}x</span> <span class="data-badge">${sourceLabel(r.source)}</span></div>
+                <div style="font-size:11px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeAdminHtml(q ? q.question : r.qId)}${when ? ` · ${when}` : ''}</div>
+              </div>
+              <div style="display:flex;gap:5px;flex-shrink:0;">
+                <button type="button" class="mini-btn approve" data-review-ok-q="${escapeAdminHtml(r.qId)}" data-review-ok-w="${encodeURIComponent(r.word)}" data-review-ok-k="${encodeURIComponent(r.normKey)}">✅ נכון</button>
+                <button type="button" class="mini-btn reject" data-review-bad-q="${escapeAdminHtml(r.qId)}" data-review-bad-w="${encodeURIComponent(r.word)}" data-review-bad-k="${encodeURIComponent(r.normKey)}">❌ שגוי — הסר</button>
+              </div>
+            </div>`;
+        }).join('');
+
+        reviewBox.querySelectorAll('[data-review-ok-q]').forEach(btn => {
+          btn.addEventListener('click', () => confirmReviewedWord(btn.dataset.reviewOkQ, decodeURIComponent(btn.dataset.reviewOkW), decodeURIComponent(btn.dataset.reviewOkK)));
+        });
+        reviewBox.querySelectorAll('[data-review-bad-q]').forEach(btn => {
+          btn.addEventListener('click', () => rejectReviewedWord(btn.dataset.reviewBadQ, decodeURIComponent(btn.dataset.reviewBadW), decodeURIComponent(btn.dataset.reviewBadK)));
         });
       }
 
@@ -12209,10 +12395,11 @@
       document.getElementById('party-submit-btn').disabled = true;
 
       const q = getPartyQuestionById(room.questionIds && room.questionIds[round]);
+      await ensureBlockedAnswersLoaded(q.id);
       let evalRes = evaluateAnswerLocal(q, raw);
       let wikiVerified = false;
 
-      if (!evalRes.valid) {
+      if (!evalRes.valid && !evalRes.blocked) {
         document.getElementById('party-answer-form').classList.add('hidden');
         document.getElementById('party-checking-box').classList.remove('hidden');
         const wikiRes = await verifyWithWikipedia(q, raw);
@@ -12242,7 +12429,7 @@
         normKey,
         valid: !!evalRes.valid,
         wikiVerified,
-        pendingReview: !evalRes.valid,
+        pendingReview: !evalRes.valid && !evalRes.blocked,
         timeout: false,
         submittedAt: Date.now()
       };
