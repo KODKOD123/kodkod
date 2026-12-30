@@ -2278,6 +2278,7 @@
             </label>
             <label class="field-label" for="input-gemini-key" style="margin-top:4px;">מפתח Gemini API אישי (אופציונלי)</label>
             <input id="input-gemini-key" class="field-input" type="password" placeholder="AIzaSy... (אופציונלי)" dir="ltr" />
+            <p style="margin:4px 0 0;font-size:12px;opacity:.75;">אם הוטמע מפתח מרכזי בקוד, שופט ה-AI פעיל לכל השחקנים. מפתח אישי כאן דורס את המרכזי במכשיר הזה בלבד.</p>
           </div>
           <div class="field-group">
             <label class="field-label" for="input-firebase-url">כתובת Firebase Realtime Database URL</label>
@@ -8771,6 +8772,9 @@
        4. DETERMINISTIC SEEDING, STORAGE HELPERS & DAILY 3-CLIMBS
        ========================================================================= */
     const DEFAULT_FIREBASE_URL = 'https://kodkod-17c6d-default-rtdb.firebaseio.com';
+    // TODO בעל המשחק: הדבק כאן מפתח Gemini API כדי להפעיל את שופט ה-AI לכל השחקנים.
+    // מומלץ להגביל את המפתח ב-Google AI Studio / Google Cloud רק לדומיין kodkod123.github.io.
+    const DEFAULT_GEMINI_API_KEY = ''; // TODO owner: paste Gemini API key here to enable AI judge for all players
     const PLAYER_NAME_KEY = 'kodkod_player_name';
     const STATE_KEY = 'kodkod_state_v2';
     const MAX_DAILY_CLIMBS = 3;
@@ -9565,12 +9569,20 @@
       return { valid: false };
     }
 
+    function getGeminiKey() {
+      return state.geminiKey || DEFAULT_GEMINI_API_KEY;
+    }
+
+    function isAiJudgeActive() {
+      return !!(getGeminiKey() && (state.aiJudgeEnabled || DEFAULT_GEMINI_API_KEY));
+    }
+
     async function verifyWithGemini(q, rawInput) {
-      if (!state.aiJudgeEnabled || !state.geminiKey) return { valid: false };
+      if (!isAiJudgeActive()) return { valid: false };
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 5000);
       try {
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(state.geminiKey)}`;
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(getGeminiKey())}`;
         const prompt = `אתה שופט קפדני למשחק טריוויה בעברית.
 שאלה: "${q.question}"
 תשובת השחקן: "${rawInput}"
@@ -9996,7 +10008,7 @@
         if (wikiRes.valid) {
           result = { valid: true, canonical: wikiRes.canonical, pct: 0, score: 100 };
           externalSource = 'wiki';
-        } else if (state.aiJudgeEnabled && state.geminiKey) {
+        } else if (isAiJudgeActive()) {
           // 2. Optional Gemini API judge
           const aiRes = await verifyWithGemini(q, raw);
           if (aiRes.valid) {
@@ -10858,7 +10870,7 @@
       }
       resetAnalyticsArmed = false;
       document.getElementById('btn-reset-analytics').textContent = '🗑️ אפס דאטה מקומי שנאסף';
-      document.getElementById('input-ai-judge').checked = !!state.aiJudgeEnabled;
+      document.getElementById('input-ai-judge').checked = isAiJudgeActive();
       document.getElementById('input-gemini-key').value = state.geminiKey || '';
       document.getElementById('input-firebase-url').value = getFirebaseBase();
       document.getElementById('modal-analytics').classList.remove('hidden');
@@ -12207,7 +12219,7 @@
         if (wikiRes.valid) {
           evalRes = { valid: true, canonical: wikiRes.canonical };
           wikiVerified = true;
-        } else if (state.aiJudgeEnabled && state.geminiKey) {
+        } else if (isAiJudgeActive()) {
           const aiRes = await verifyWithGemini(q, raw);
           if (aiRes.valid) {
             evalRes = { valid: true, canonical: aiRes.canonical };
