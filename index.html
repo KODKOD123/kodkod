@@ -2268,6 +2268,9 @@
       <div id="analytics-players-note" style="font-size:12px;color:var(--text-dim);text-align:center;line-height:1.45;">
         נכנסו היום: … · נכנסו החודש: …
       </div>
+      <div id="analytics-sources" style="font-size:12px;color:var(--text-dim);text-align:center;line-height:1.6;">
+        מקורות כניסה (היום): …
+      </div>
 
       <p style="font-size:13px;color:var(--text-dim);line-height:1.45;">
         אישור מילה מעביר אותה מיד ל־<code>/approved/{questionId}</code> בענן לכל השחקנים, והאחוזים מתעדכנים מ־<code>/stats</code>.
@@ -9781,9 +9784,75 @@
     /* =========================================================================
        PLAYER ANALYTICS (anonymous, device-based unique counts)
        Nodes: analytics/{daily,monthly,enteredDaily,enteredMonthly}/{period}/{deviceId}=true
-              analytics/players/{deviceId}={firstSeen,lastSeen}
+              analytics/{sourceEnteredDaily,sourcePlayedDaily}/{date}/{source}/{deviceId}=true
+              analytics/players/{deviceId}={firstSeen,lastSeen,firstSource}
               analytics/meta={startedAt}
+
+       Source attribution (which video/link brought the player):
+       - Session source: utm_campaign || utm_source from the current URL, or
+         'youtube-referrer' when document.referrer is YouTube and no UTM.
+       - First-touch: the first known source ever seen on this device, kept in
+         localStorage 'kodkod_first_source' and never overwritten.
+       - Entered-by-source counts only actual arrivals with a session source
+         (entered the game from that link today).
+       - Played-by-source uses the session source, falling back to first-touch,
+         so a player who arrived from a video and plays later still counts.
+       - Direct/unknown visits write no source nodes (data stays clean).
        ========================================================================= */
+    let sessionSource = null; // {source, medium, campaign} for this visit
+
+    function sanitizeUtmValue(v) {
+      return String(v || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40);
+    }
+
+    function getFirstTouchSource() {
+      try {
+        const raw = localStorage.getItem('kodkod_first_source');
+        const obj = raw ? JSON.parse(raw) : null;
+        return (obj && obj.source) ? obj : null;
+      } catch (e) { return null; }
+    }
+
+    // Capture utm_* / YouTube referrer once at load, persist first-touch,
+    // then strip utm params from the URL (room/admin/challenge params kept).
+    function captureSourceAttribution() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const utmSource = sanitizeUtmValue(params.get('utm_source'));
+        const utmMedium = sanitizeUtmValue(params.get('utm_medium'));
+        const utmCampaign = sanitizeUtmValue(params.get('utm_campaign'));
+        let source = utmCampaign || utmSource;
+        let medium = utmMedium;
+        if (!source) {
+          const ref = String(document.referrer || '');
+          if (/youtube\.com|youtu\.be/i.test(ref)) { source = 'youtube-referrer'; medium = medium || 'referral'; }
+        }
+        if (source) {
+          sessionSource = { source, medium, campaign: utmCampaign };
+          if (!getFirstTouchSource()) {
+            localStorage.setItem('kodkod_first_source', JSON.stringify({
+              source, medium, campaign: utmCampaign, ts: Date.now()
+            }));
+          }
+        }
+        if (params.has('utm_source') || params.has('utm_medium') || params.has('utm_campaign')) {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('utm_source');
+          url.searchParams.delete('utm_medium');
+          url.searchParams.delete('utm_campaign');
+          window.history.replaceState({}, '', url.toString());
+        }
+      } catch (e) {
+        // Attribution must never block or break gameplay.
+      }
+    }
+
+    function attributionSourceForPlayed() {
+      if (sessionSource && sessionSource.source) return sessionSource.source;
+      const first = getFirstTouchSource();
+      return first ? first.source : null;
+    }
+
     function analyticsDateStr(date = new Date()) {
       try {
         const parts = new Intl.DateTimeFormat('en-GB', {
@@ -9809,15 +9878,26 @@
     async function trackEntered() {
       try {
         const today = analyticsDateStr();
-        if (localStorage.getItem('kodkod_analytics_entered_day') === today) return;
         if (analyticsTrackingInFlight.has('entered')) return;
         analyticsTrackingInFlight.add('entered');
         const deviceId = getPartyPlayerId();
-        await Promise.all([
-          fbPut(`analytics/enteredDaily/${today}/${deviceId}`, true),
-          fbPut(`analytics/enteredMonthly/${analyticsMonthStr()}/${deviceId}`, true)
-        ]);
+        const writes = [];
+        if (localStorage.getItem('kodkod_analytics_entered_day') !== today) {
+          writes.push(
+            fbPut(`analytics/enteredDaily/${today}/${deviceId}`, true),
+            fbPut(`analytics/enteredMonthly/${analyticsMonthStr()}/${deviceId}`, true)
+          );
+        }
+        // Source entry: only an actual arrival from a tagged link / YouTube,
+        // once per device per day per source (even if entered earlier direct).
+        const src = sessionSource && sessionSource.source;
+        const srcGuard = src ? `${today}:${src}` : null;
+        if (src && localStorage.getItem('kodkod_analytics_source_entered_day') !== srcGuard) {
+          writes.push(fbPut(`analytics/sourceEnteredDaily/${today}/${src}/${deviceId}`, true));
+        }
+        if (writes.length) await Promise.all(writes);
         localStorage.setItem('kodkod_analytics_entered_day', today);
+        if (srcGuard) localStorage.setItem('kodkod_analytics_source_entered_day', srcGuard);
       } catch (e) {
         // Analytics must never block or break gameplay.
       } finally {
@@ -9828,19 +9908,32 @@
     async function trackPlayed() {
       try {
         const today = analyticsDateStr();
-        if (localStorage.getItem('kodkod_analytics_played_day') === today) return;
         if (analyticsTrackingInFlight.has('played')) return;
         analyticsTrackingInFlight.add('played');
         const deviceId = getPartyPlayerId();
         const now = Date.now();
         const isFirstSeen = !localStorage.getItem('kodkod_analytics_first_seen');
+        const playedSource = attributionSourceForPlayed();
+        const srcGuard = playedSource ? `${today}:${playedSource}` : null;
+        const alreadyPlayedToday = localStorage.getItem('kodkod_analytics_played_day') === today;
+        const alreadySourcePlayed = !srcGuard ||
+          localStorage.getItem('kodkod_analytics_source_played_day') === srcGuard;
+        if (alreadyPlayedToday && alreadySourcePlayed && !isFirstSeen) return;
         const playerPatch = { lastSeen: now };
-        if (isFirstSeen) playerPatch.firstSeen = now;
-        const writes = [
-          fbPut(`analytics/daily/${today}/${deviceId}`, true),
-          fbPut(`analytics/monthly/${analyticsMonthStr()}/${deviceId}`, true),
-          fbPatch(`analytics/players/${deviceId}`, playerPatch)
-        ];
+        if (isFirstSeen) {
+          playerPatch.firstSeen = now;
+          if (playedSource) playerPatch.firstSource = playedSource;
+        }
+        const writes = [fbPatch(`analytics/players/${deviceId}`, playerPatch)];
+        if (!alreadyPlayedToday) {
+          writes.push(
+            fbPut(`analytics/daily/${today}/${deviceId}`, true),
+            fbPut(`analytics/monthly/${analyticsMonthStr()}/${deviceId}`, true)
+          );
+        }
+        if (playedSource && !alreadySourcePlayed) {
+          writes.push(fbPut(`analytics/sourcePlayedDaily/${today}/${playedSource}/${deviceId}`, true));
+        }
         if (isFirstSeen) {
           writes.push((async () => {
             const startedAt = await fbGet('analytics/meta/startedAt').catch(() => null);
@@ -9849,6 +9942,7 @@
         }
         await Promise.all(writes);
         localStorage.setItem('kodkod_analytics_played_day', today);
+        if (srcGuard) localStorage.setItem('kodkod_analytics_source_played_day', srcGuard);
         if (isFirstSeen) localStorage.setItem('kodkod_analytics_first_seen', String(now));
       } catch (e) {
         // Analytics must never block or break gameplay.
@@ -9860,11 +9954,13 @@
     async function fetchPlayerAnalytics() {
       const ids = ['kpi-players-today', 'kpi-players-month', 'kpi-players-total'];
       const note = document.getElementById('analytics-players-note');
+      const sourcesEl = document.getElementById('analytics-sources');
       ids.forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = '…';
       });
       if (note) note.textContent = 'נכנסו היום: … · נכנסו החודש: …';
+      if (sourcesEl) sourcesEl.textContent = 'מקורות כניסה (היום): …';
       try {
         const today = analyticsDateStr();
         const month = analyticsMonthStr();
@@ -9891,12 +9987,51 @@
           noteText += ` · המדידה החלה ב־${started}`;
         }
         if (note) note.textContent = noteText;
+        // Sources today: entered (arrived from link) + played (attributed).
+        if (sourcesEl) {
+          try {
+            const [srcEntered, srcPlayed] = await Promise.all([
+              fbGet(`analytics/sourceEnteredDaily/${today}`, 'shallow=true'),
+              fbGet(`analytics/sourcePlayedDaily/${today}`, 'shallow=true')
+            ]);
+            const names = [...new Set([
+              ...Object.keys(srcEntered || {}), ...Object.keys(srcPlayed || {})
+            ])];
+            if (!names.length) {
+              sourcesEl.textContent = 'מקורות כניסה (היום): אין עדיין כניסות מסומנות היום';
+            } else {
+              const rows = await Promise.all(names.map(async (name) => {
+                const [entered, played] = await Promise.all([
+                  (srcEntered && srcEntered[name])
+                    ? fbGet(`analytics/sourceEnteredDaily/${today}/${name}`, 'shallow=true').catch(() => null)
+                    : null,
+                  (srcPlayed && srcPlayed[name])
+                    ? fbGet(`analytics/sourcePlayedDaily/${today}/${name}`, 'shallow=true').catch(() => null)
+                    : null
+                ]);
+                return { name, entered: countAnalyticsKeys(entered), played: countAnalyticsKeys(played) };
+              }));
+              rows.sort((a, b) => (b.entered - a.entered) || (b.played - a.played));
+              const yt = rows.filter(r => /^(shorts|trailer|bio|youtube)/.test(r.name));
+              const ytEntered = yt.reduce((sum, r) => sum + r.entered, 0);
+              const ytPlayed = yt.reduce((sum, r) => sum + r.played, 0);
+              const lines = rows.map(r =>
+                `${r.name}: נכנסו ${r.entered.toLocaleString('he-IL')} · שיחקו ${r.played.toLocaleString('he-IL')}`);
+              sourcesEl.innerHTML =
+                `מקורות כניסה (היום) — יוטיוב סה״כ: נכנסו ${ytEntered.toLocaleString('he-IL')} · שיחקו ${ytPlayed.toLocaleString('he-IL')}<br>` +
+                lines.join('<br>');
+            }
+          } catch (e) {
+            sourcesEl.textContent = 'מקורות כניסה (היום): לא הצלחנו לטעון כרגע.';
+          }
+        }
       } catch (e) {
         ids.forEach(id => {
           const el = document.getElementById(id);
           if (el) el.textContent = '—';
         });
         if (note) note.textContent = 'לא הצלחנו לטעון נתוני שחקנים מהענן כרגע.';
+        if (sourcesEl) sourcesEl.textContent = 'מקורות כניסה (היום): לא הצלחנו לטעון כרגע.';
       }
     }
 
@@ -12672,6 +12807,7 @@
       updateMidnightCountdown();
       setInterval(updateMidnightCountdown, 1000);
 
+      captureSourceAttribution();
       trackEntered();
 
       // Sync cloud stats, approved words & daily leaderboard
