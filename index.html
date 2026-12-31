@@ -9208,7 +9208,7 @@
     }
 
     async function pushApprovedWordToCloud(qId, word, source) {
-      // Checker-approved (Wikipedia/Gemini) words go straight to /approved so
+      // Checker-approved (Wikipedia/Wikidata/Wiktionary/Gemini) words go to /approved so
       // every player/device gets them from the bank next time. Only checker-
       // REJECTED words reach the owner (via /pending). Fail-silent.
       try {
@@ -9421,6 +9421,9 @@
       if (trimmed.length < 2) return { valid: false };
       // Owner-blocked false positives stay invalid even if bank/learned match.
       if (isBlockedAnswerCached(q.id, trimmed)) return { valid: false, blocked: true };
+      // Generic category word (e.g. "סרט" for a Pixar-film question) is
+      // never a specific valid answer, even if it matches keywords/bank.
+      if (isGenericAnswer(q, trimmed)) return { valid: false, generic: true };
 
       const opts = {
         prefixes: q.prefixes || [],
@@ -9505,125 +9508,434 @@
       return { valid: false };
     }
 
-    async function verifyWithWikipedia(q, rawInput) {
-      const clean = String(rawInput || '').trim();
-      if (clean.length < 2) return { valid: false };
+    /* =========================================================================
+       CHECKER V2 — free sources only (Wikipedia + Wikidata + Wiktionary),
+       in parallel, first approval wins. Hard guard: a generic/category word
+       (e.g. answering "סרט" to a Pixar-film question) is never a valid
+       specific answer, even though it matches validation keywords.
+       ========================================================================= */
+    const GENERIC_ANSWER_TERMS = [
+      'סרט', 'קבוצה', 'ציפור', 'עוף', 'חיה', 'בעל חיים', 'מכשיר', 'מאכל', 'שיר',
+      'ספר', 'עיר', 'מדינה', 'מקצוע', 'כלי', 'צבע', 'פרי', 'ירק', 'דמות', 'משחק',
+      'ספורט', 'מוזיקה', 'להקה', 'זמר', 'זמרת', 'שחקן', 'שחקנית', 'אדם', 'איש',
+      'אישה', 'מקום', 'דבר', 'משהו', 'תשובה', 'שאלה', 'סוג', 'מין', 'שם', 'מילה',
+      'חפץ', 'מוצר', 'גאדגט', 'מכשיר חשמלי', 'כלי נגינה', 'כלי תחבורה', 'רכב',
+      'בגד', 'לבוש', 'תבלין', 'קינוח', 'משקה', 'לחם', 'גבינה', 'דג', 'יונק',
+      'זוחל', 'חרק', 'עץ', 'פרח', 'צמח', 'איבר', 'עצם', 'הר', 'נהר', 'אגם', 'ים',
+      'אי', 'מדבר', 'רחוב', 'חוף', 'קיבוץ', 'סדרה', 'תוכנית', 'גיבור', 'גיבורה'
+    ];
 
-      if (q.requiredLetter) {
-        const norm = HebrewTextNormalizer.normalizeHebrew(clean);
-        const candidates = HebrewTextNormalizer.stripPrefixes(norm, q.prefixes || []);
-        const okLetter = candidates.some(c => c.startsWith(q.requiredLetter) || HebrewTextNormalizer.stripDefiniteArticle(c).startsWith(q.requiredLetter));
-        if (!okLetter) return { valid: false };
+    function checkerNorm(s) {
+      return HebrewTextNormalizer.normalizeHebrew(String(s || '')).toLowerCase();
+    }
+
+    function checkerAnswerVariants(clean) {
+      const norm = checkerNorm(clean);
+      const bare = HebrewTextNormalizer.stripDefiniteArticle(norm);
+      const variants = new Set([norm, bare]);
+      [norm, bare].forEach(base => {
+        if (!base) return;
+        HebrewTextNormalizer.expandHebrewInflections(base).forEach(f => variants.add(f));
+        // Plural/construct forms so e.g. פינגווין matches article פינגוויניים
+        const words = base.split(' ');
+        const last = words[words.length - 1];
+        const head = words.slice(0, -1).join(' ');
+        const attach = w => (head ? `${head} ${w}` : w);
+        if (last.length >= 3) {
+          variants.add(attach(last + 'ימ'));
+          variants.add(attach(last + 'ות'));
+          if (last.endsWith('ה')) variants.add(attach(last.slice(0, -1) + 'ות'));
+          if (last.endsWith('י')) variants.add(attach(last + 'ימ'));
+        }
+      });
+      return Array.from(variants).filter(v => v && v.length >= 2);
+    }
+
+    function checkerTitleMatchesAnswer(title, clean) {
+      const normTitle = checkerNorm(String(title || '').replace(/\s*\([^)]*\)\s*/g, ' '));
+      const bareTitle = HebrewTextNormalizer.stripDefiniteArticle(normTitle);
+      for (const v of checkerAnswerVariants(clean)) {
+        if (normTitle === v || bareTitle === v) return true;
+        const skT = HebrewTextNormalizer.toKtivSkeleton(normTitle.replace(/\s+/g, ''));
+        const skB = HebrewTextNormalizer.toKtivSkeleton(bareTitle.replace(/\s+/g, ''));
+        const skV = HebrewTextNormalizer.toKtivSkeleton(v.replace(/\s+/g, ''));
+        if (skV.length >= 3 && (skT === skV || skB === skV)) return true;
+        if (v.length >= 5 && Math.abs(bareTitle.length - v.length) <= 1 &&
+            HebrewTextNormalizer.levenshtein(bareTitle, v) <= 1) return true;
       }
+      return false;
+    }
 
-      const keywords = (Array.isArray(q.validationKeywords) && q.validationKeywords.length > 0)
-        ? q.validationKeywords
-        : [];
-      const deadline = Date.now() + 6000;
+    // True when the answer is just the category/generic word itself:
+    // equals or is contained in a validation keyword, the category name,
+    // a question word, a declared prefix, or the generic-terms list; or
+    // every word of the answer comes from that generic vocabulary.
+    function isGenericAnswer(q, rawInput) {
+      const norm = checkerNorm(rawInput);
+      if (!norm) return true;
+      const bare = HebrewTextNormalizer.stripDefiniteArticle(norm);
+      const genericPhrases = new Set();
+      const genericWords = new Set();
+      const addPhrase = (p) => {
+        const np = checkerNorm(p);
+        if (!np) return;
+        genericPhrases.add(np);
+        genericPhrases.add(HebrewTextNormalizer.stripDefiniteArticle(np));
+        np.split(' ').forEach(w => { if (w.length >= 2) genericWords.add(w); });
+      };
+      GENERIC_ANSWER_TERMS.forEach(addPhrase);
+      (q.validationKeywords || []).forEach(addPhrase);
+      if (q.category) addPhrase(q.category);
+      (q.prefixes || []).forEach(addPhrase);
+      const stopwords = new Set(['של', 'או', 'את', 'עם', 'על', 'אל', 'מן', 'מה', 'מי', 'שאינם', 'שאינו', 'שמתחיל', 'שמתחילה', 'באות', 'מפורסם', 'מפורסמת', 'מוכר', 'מוכרת', 'ישראלי', 'ישראלית', 'בעברית', 'באנגלית']);
+      checkerNorm(q.question || '').split(' ').forEach(w => {
+        if (w.length >= 2 && !stopwords.has(w)) genericWords.add(w);
+      });
 
-      const fetchWiki = async (params) => {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const remaining = deadline - Date.now();
-          if (remaining <= 300) return null;
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), remaining);
-          try {
-            const url = `https://he.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1&prop=extracts|categories&exintro&explaintext&cllimit=50&${params}`;
-            const res = await fetch(url, { signal: controller.signal });
-            if (!res.ok) throw new Error('wiki http ' + res.status);
-            const data = await res.json();
-            const pages = data && data.query && data.query.pages;
-            return pages ? Object.values(pages) : null;
-          } catch (e) {
-            if (attempt === 0 && deadline - Date.now() > 1200) {
-              await new Promise(r => setTimeout(r, 400));
-              continue;
-            }
-            return null;
-          } finally {
-            clearTimeout(timeoutId);
+      if (genericPhrases.has(norm) || genericPhrases.has(bare)) return true;
+      // Answer contained in a keyword/category phrase, e.g. "סרט" ⊂ "סרט אנימציה"
+      for (const phrase of genericPhrases) {
+        if (phrase.length > norm.length && (` ${phrase} `).includes(` ${norm} `)) return true;
+        if (phrase.length > bare.length && (` ${phrase} `).includes(` ${bare} `)) return true;
+      }
+      // Every word of the answer is generic/question vocabulary
+      const words = bare.split(' ').filter(Boolean);
+      if (words.length > 0 && words.every(w => genericWords.has(w) || genericWords.has(HebrewTextNormalizer.stripDefiniteArticle(w)))) return true;
+      return false;
+    }
+
+    function checkerRequiredLetterOk(q, clean) {
+      if (!q.requiredLetter) return true;
+      const norm = checkerNorm(clean);
+      const candidates = HebrewTextNormalizer.stripPrefixes(norm, q.prefixes || []);
+      return candidates.some(c => c.startsWith(q.requiredLetter) ||
+        HebrewTextNormalizer.stripDefiniteArticle(c).startsWith(q.requiredLetter));
+    }
+
+    // Expanded keyword set: validation keywords + Hebrew variants
+    // (plural/construct/inflection) + a small English synonym map for
+    // Wikidata descriptions/labels. Generic "מין של"/"סוג של" dropped when
+    // specific keywords exist.
+    function checkerKeywords(q) {
+      let base = Array.isArray(q.validationKeywords) ? q.validationKeywords.slice() : [];
+      const specific = base.filter(kw => kw !== 'מין של' && kw !== 'סוג של');
+      if (specific.length > 0) base = specific;
+      if (base.length === 0 && q.category) base = [q.category];
+      const EN_SYNONYMS = [
+        [/עוף|ציפור/, ['bird', 'birds']],
+        [/יונק/, ['mammal', 'mammals']],
+        [/בעל חיים|חיה/, ['animal', 'animals', 'mammal', 'bird', 'fish', 'reptile', 'insect']],
+        [/(^| )דג( |$)/, ['fish']],
+        [/זוחל/, ['reptile', 'reptiles']],
+        [/חרק/, ['insect', 'insects']],
+        [/כדורסל/, ['basketball']],
+        [/כדורגל/, ['football', 'soccer']],
+        [/קבוצת|מועדון/, ['team', 'club']],
+        [/מכשיר חשמלי|אלקטרוניקה|גאדג/, ['מכשירי חשמל', 'electrical device', 'home appliance', 'appliance', 'electronic device', 'device']],
+        [/סרט|הנפשה|אנימציה/, ['animated film', 'animation film', 'film']],
+        [/דיסני/, ['disney']],
+        [/פיקסאר/, ['pixar']],
+        [/עיר|יישוב/, ['city', 'town', 'village']],
+        [/מדינה/, ['country', 'state']],
+        [/פרי/, ['fruit']],
+        [/ירק/, ['vegetable']],
+        [/צמח|עץ|פרח/, ['plant', 'tree', 'flower']],
+        [/כלי נגינה/, ['musical instrument', 'instrument']],
+        [/להקה/, ['band', 'musical group']],
+        [/זמר|מוזיקאי/, ['singer', 'musician']],
+        [/מקצוע/, ['occupation', 'profession']],
+        [/צבע/, ['color', 'colour']],
+        [/מאכל|מנה|תבשיל/, ['food', 'dish']],
+        [/משקה/, ['drink', 'beverage']],
+        [/רכב|תחבורה/, ['vehicle', 'car']],
+        [/ספר/, ['book', 'novel']],
+        [/(^| )שיר( |$)/, ['song']]
+      ];
+      const out = new Set();
+      base.forEach(kw => {
+        const nk = checkerNorm(kw);
+        if (!nk) return;
+        out.add(nk);
+        HebrewTextNormalizer.expandHebrewInflections(nk).forEach(f => out.add(f));
+        const words = nk.split(' ');
+        const last = words[words.length - 1];
+        const head = words.slice(0, -1).join(' ');
+        const attach = w => (head ? `${head} ${w}` : w);
+        if (words.length > 1 && words[0].length >= 3 && !words[0].endsWith('י')) {
+          out.add(`${words[0]}י ${words.slice(1).join(' ')}`);
+        }
+        if (last.length >= 3) {
+          out.add(attach(last + 'ימ'));
+          out.add(attach(last + 'ות'));
+          if (last.endsWith('ה')) {
+            out.add(attach(last.slice(0, -1) + 'ות'));
+            out.add(attach(last.slice(0, -1) + 'ת'));
           }
+        }
+        EN_SYNONYMS.forEach(([re, ens]) => {
+          if (re.test(kw)) ens.forEach(en => out.add(en));
+        });
+      });
+      return Array.from(out).filter(k => k.length >= 2);
+    }
+
+    // Keyword evidence in content text (never the answer/title itself).
+    // Short keywords need a word boundary (with optional Hebrew prefix
+    // letter) so e.g. "דג" does not match inside "דגל".
+    function checkerKeywordHit(haystackRaw, keywords, q) {
+      // Primary-keyword acronym (e.g. NBA) must appear in the evidence, so a
+      // generic "קבוצת כדורסל" mention (Barcelona) cannot pass an NBA question.
+      const primary = q && Array.isArray(q.validationKeywords) ? q.validationKeywords[0] : '';
+      if (primary && /^[A-Z]{2,}$/.test(primary)) {
+        if (!checkerNorm(haystackRaw).includes(primary.toLowerCase())) return false;
+      }
+      const haystack = ` ${checkerNorm(haystackRaw)} `;
+      if (haystack.trim().length === 0) return false;
+      return keywords.some(kw => {
+        if (!kw) return false;
+        if (kw.length >= 4 || kw.includes(' ')) return haystack.includes(kw);
+        const esc = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(^|[^א-תa-z0-9])[בהלמוש]?${esc}([^א-תa-z0-9]|$)`).test(haystack);
+      });
+    }
+
+    async function checkerFetchJson(url, deadline) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 250) return null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const left = deadline - Date.now();
+        if (left <= 250) return null;
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), left);
+        try {
+          const res = await fetch(url, { signal: controller.signal });
+          if (res.ok) return await res.json();
+          if ((res.status === 429 || res.status >= 500) && attempt === 0 && deadline - Date.now() > 1500) {
+            await new Promise(r => setTimeout(r, 450));
+            continue;
+          }
+          return null;
+        } catch (e) {
+          if (attempt === 0 && deadline - Date.now() > 1500) {
+            await new Promise(r => setTimeout(r, 450));
+            continue;
+          }
+          return null;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      }
+      return null;
+    }
+
+    function checkerApprove(q, canonical, source) {
+      if (!Array.isArray(q.validRare)) q.validRare = [];
+      if (!q.validRare.includes(canonical)) q.validRare.push(canonical);
+      if (!Array.isArray(state.learnedAnswers[q.id])) state.learnedAnswers[q.id] = [];
+      if (!state.learnedAnswers[q.id].includes(canonical)) {
+        state.learnedAnswers[q.id].push(canonical);
+        saveState();
+      }
+      pushApprovedWordToCloud(q.id, canonical, source);
+      return { valid: true, canonical, source };
+    }
+
+    async function verifyWithWikipedia(q, rawInput, deadline = Date.now() + 6000) {
+      const clean = String(rawInput || '').trim();
+      if (clean.length < 2 || isGenericAnswer(q, clean) || !checkerRequiredLetterOk(q, clean)) return { valid: false };
+      const keywords = checkerKeywords(q);
+
+      const fetchPages = async (params) => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const data = await checkerFetchJson(
+            `https://he.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1&prop=extracts|categories&exintro&explaintext&cllimit=100&${params}`,
+            deadline);
+          if (data && data.query && data.query.pages) return Object.values(data.query.pages);
+          if (attempt === 0 && deadline - Date.now() > 1500) {
+            await new Promise(r => setTimeout(r, 350));
+            continue;
+          }
+          return null;
         }
         return null;
       };
 
-      const normAnswer = HebrewTextNormalizer.normalizeHebrew(clean);
-      const answerVariants = new Set([normAnswer, HebrewTextNormalizer.stripDefiniteArticle(normAnswer)]);
-      HebrewTextNormalizer.expandHebrewInflections(normAnswer).forEach(f => answerVariants.add(f));
-      HebrewTextNormalizer.expandHebrewInflections(HebrewTextNormalizer.stripDefiniteArticle(normAnswer)).forEach(f => answerVariants.add(f));
-
-      const titleMatchesAnswer = (title) => {
-        const normTitle = HebrewTextNormalizer.normalizeHebrew(title);
-        const bareTitle = HebrewTextNormalizer.stripDefiniteArticle(normTitle);
-        for (const v of answerVariants) {
-          if (!v) continue;
-          if (normTitle === v || bareTitle === v) return true;
-          if (HebrewTextNormalizer.toKtivSkeleton(normTitle) === HebrewTextNormalizer.toKtivSkeleton(v)) return true;
-          if (HebrewTextNormalizer.toKtivSkeleton(bareTitle) === HebrewTextNormalizer.toKtivSkeleton(v)) return true;
-          if (v.length >= 5 && HebrewTextNormalizer.levenshtein(bareTitle, v) <= 1) return true;
-        }
-        return false;
-      };
-
-      const evaluatePages = (pages, requireTitleMatch) => {
+      const evaluatePages = (pages) => {
         if (!Array.isArray(pages)) return null;
         for (const page of pages) {
           if (!page || page.missing !== undefined || !page.extract) continue;
-          const title = String(page.title || clean).replace(/\s*\([^)]*\)\s*/g, '').trim();
+          const title = String(page.title || '').replace(/\s*\([^)]*\)\s*/g, '').trim();
           const extract = String(page.extract || '');
           const categories = Array.isArray(page.categories)
             ? page.categories.map(c => String(c.title || '').replace(/^קטגוריה:/, '')).join(' | ')
             : '';
           if (extract.includes('האם התכוונתם ל') || categories.includes('פירושונים')) continue;
-          if (requireTitleMatch && !titleMatchesAnswer(title)) continue;
-          if (q.requiredLetter) {
-            const normTitle = HebrewTextNormalizer.normalizeHebrew(title);
-            const okTitle = normTitle.startsWith(q.requiredLetter) || HebrewTextNormalizer.stripDefiniteArticle(normTitle).startsWith(q.requiredLetter);
-            if (!okTitle) continue;
-          }
-          if (keywords.length === 0) {
-            // No keywords defined: a real, non-disambiguation article whose
-            // title matches the answer is enough.
-            if (titleMatchesAnswer(title)) return title;
-            continue;
-          }
-          // Normalize final letters etc. so keyword "עוף" matches "עופות" in the extract.
-          // Drop overly generic keywords ("מין של"/"סוג של") when specific ones exist,
-          // otherwise almost any species article passes any animal question.
-          const specificKeywords = keywords.filter(kw => kw !== 'מין של' && kw !== 'סוג של');
-          const effectiveKeywords = specificKeywords.length > 0 ? specificKeywords : keywords;
-          const haystack = HebrewTextNormalizer.normalizeHebrew(`${title} ${extract.slice(0, 2500)} ${categories}`);
-          if (effectiveKeywords.some(kw => haystack.includes(HebrewTextNormalizer.normalizeHebrew(kw)))) return title;
+          // Answer must match the article title (normalized/skeleton/variant)
+          if (!checkerTitleMatchesAnswer(title, clean)) continue;
+          if (q.requiredLetter && !checkerRequiredLetterOk(q, title)) continue;
+          if (keywords.length === 0) return title;
+          // Evidence from article content only — not the title/answer itself.
+          // Full intro extract (not just first 2500 chars) + all categories.
+          if (checkerKeywordHit(`${extract.slice(0, 8000)} ${categories}`, keywords, q)) return title;
         }
         return null;
       };
 
-      const approve = (title) => {
-        if (!Array.isArray(q.validRare)) q.validRare = [];
-        if (!q.validRare.includes(title)) q.validRare.push(title);
-        if (!Array.isArray(state.learnedAnswers[q.id])) state.learnedAnswers[q.id] = [];
-        if (!state.learnedAnswers[q.id].includes(title)) {
-          state.learnedAnswers[q.id].push(title);
-          saveState();
-        }
-        pushApprovedWordToCloud(q.id, title, 'wikipedia');
-        return { valid: true, canonical: title, source: 'wiki' };
-      };
-
-      // 1. Exact-title lookup, including spelling/inflection variants
       const titleCandidates = Array.from(new Set([
         clean,
-        ...Array.from(answerVariants).filter(v => v && v.length >= 2)
+        ...checkerAnswerVariants(clean)
       ])).slice(0, 5);
-      let pages = await fetchWiki(`titles=${titleCandidates.map(encodeURIComponent).join('|')}`);
-      let approvedTitle = evaluatePages(pages, false);
-      if (approvedTitle) return approve(approvedTitle);
+      let approvedTitle = evaluatePages(await fetchPages(`titles=${titleCandidates.map(encodeURIComponent).join('|')}`));
+      if (approvedTitle) return { valid: true, canonical: approvedTitle, source: 'wikipedia' };
 
-      // 2. Search fallback: spelling variants / plurals / different article names
-      pages = await fetchWiki(`generator=search&gsrsearch=${encodeURIComponent(clean)}&gsrlimit=5&gsrnamespace=0`);
-      approvedTitle = evaluatePages(pages, true);
-      if (approvedTitle) return approve(approvedTitle);
+      approvedTitle = evaluatePages(await fetchPages(
+        `generator=search&gsrsearch=${encodeURIComponent(clean)}&gsrlimit=5&gsrnamespace=0`));
+      if (approvedTitle) return { valid: true, canonical: approvedTitle, source: 'wikipedia' };
 
+      return { valid: false };
+    }
+
+    async function verifyWithWikidata(q, rawInput, deadline = Date.now() + 6000) {
+      const clean = String(rawInput || '').trim();
+      if (clean.length < 2 || isGenericAnswer(q, clean) || !checkerRequiredLetterOk(q, clean)) return { valid: false };
+      const keywords = checkerKeywords(q);
+      try {
+        const search = await checkerFetchJson(
+          `https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&origin=*&language=he&uselang=he&type=item&limit=7&search=${encodeURIComponent(clean)}`,
+          deadline);
+        const hits = (search && Array.isArray(search.search)) ? search.search : [];
+        // Entity label/alias must match the answer
+        const matched = hits.filter(h =>
+          checkerTitleMatchesAnswer(h.label || '', clean) ||
+          checkerTitleMatchesAnswer((h.match && h.match.text) || '', clean));
+        if (matched.length === 0) return { valid: false };
+
+        const ids = matched.map(h => h.id).filter(Boolean).slice(0, 7);
+        const data = await checkerFetchJson(
+          `https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*&props=labels|aliases|descriptions|claims&languages=he|en&ids=${ids.join('|')}`,
+          deadline);
+        const entities = (data && data.entities) ? Object.values(data.entities) : [];
+        if (entities.length === 0) return { valid: false };
+
+        // Collect instance-of / subclass / parent-taxon / part-of claim ids
+        const claimProps = ['P31', 'P279', 'P171', 'P361', 'P105'];
+        const claimIds = new Set();
+        entities.forEach(e => {
+          claimProps.forEach(p => {
+            ((e.claims && e.claims[p]) || []).forEach(c => {
+              const v = c && c.mainsnak && c.mainsnak.datavalue && c.mainsnak.datavalue.value;
+              if (v && v.id) claimIds.add(v.id);
+            });
+          });
+        });
+        let claimLabels = {};
+        if (claimIds.size > 0) {
+          const labelData = await checkerFetchJson(
+            `https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*&props=labels&languages=he|en&ids=${Array.from(claimIds).slice(0, 50).join('|')}`,
+            deadline);
+          if (labelData && labelData.entities) {
+            Object.entries(labelData.entities).forEach(([id, e]) => {
+              claimLabels[id] = Object.values(e.labels || {}).map(l => l.value).join(' ');
+            });
+          }
+        }
+
+        for (const e of entities) {
+          const heLabel = (e.labels && e.labels.he && e.labels.he.value) || '';
+          const aliases = ((e.aliases && e.aliases.he) || []).map(a => a.value);
+          const labelOk = checkerTitleMatchesAnswer(heLabel, clean) ||
+            aliases.some(a => checkerTitleMatchesAnswer(a, clean)) ||
+            matched.some(h => h.id === e.id);
+          if (!labelOk) continue;
+          if (q.requiredLetter && heLabel && !checkerRequiredLetterOk(q, heLabel)) continue;
+          const descriptions = Object.values(e.descriptions || {}).map(d => d.value).join(' | ');
+          const myClaimLabels = claimProps.flatMap(p =>
+            ((e.claims && e.claims[p]) || []).map(c => {
+              const v = c && c.mainsnak && c.mainsnak.datavalue && c.mainsnak.datavalue.value;
+              return (v && claimLabels[v.id]) || '';
+            })).join(' | ');
+          // Evidence from description/claims only — not label/answer itself
+          if (keywords.length === 0) {
+            if (descriptions.trim().length > 0) return { valid: true, canonical: heLabel || clean, source: 'wikidata' };
+            continue;
+          }
+          if (checkerKeywordHit(`${descriptions} ${myClaimLabels}`, keywords, q)) {
+            return { valid: true, canonical: heLabel || clean, source: 'wikidata' };
+          }
+        }
+      } catch (e) {}
+      return { valid: false };
+    }
+
+    async function verifyWithWiktionary(q, rawInput, deadline = Date.now() + 6000) {
+      const clean = String(rawInput || '').trim();
+      if (clean.length < 2 || isGenericAnswer(q, clean) || !checkerRequiredLetterOk(q, clean)) return { valid: false };
+      const keywords = checkerKeywords(q);
+      if (keywords.length === 0) return { valid: false };
+
+      const fetchPages = async (params) => {
+        const data = await checkerFetchJson(
+          `https://he.wiktionary.org/w/api.php?action=query&format=json&origin=*&redirects=1&prop=extracts|categories&explaintext&cllimit=100&${params}`,
+          deadline);
+        return (data && data.query && data.query.pages) ? Object.values(data.query.pages) : null;
+      };
+
+      const evaluatePages = (pages) => {
+        if (!Array.isArray(pages)) return null;
+        for (const page of pages) {
+          if (!page || page.missing !== undefined || !page.extract) continue;
+          const title = String(page.title || '').replace(/\s*\([^)]*\)\s*/g, '').trim();
+          if (!checkerTitleMatchesAnswer(title, clean)) continue;
+          if (q.requiredLetter && !checkerRequiredLetterOk(q, title)) continue;
+          const categories = Array.isArray(page.categories)
+            ? page.categories.map(c => String(c.title || '').replace(/^קטגוריה:/, '')).join(' | ')
+            : '';
+          // Definition text + categories as evidence, not the headword itself.
+          // Skip the headword line (first line) of the extract.
+          const body = String(page.extract || '').split('\n').slice(1).join('\n');
+          if (checkerKeywordHit(`${body.slice(0, 4000)} ${categories}`, keywords, q)) return title;
+        }
+        return null;
+      };
+
+      const titleCandidates = Array.from(new Set([clean, ...checkerAnswerVariants(clean)])).slice(0, 5);
+      let approvedTitle = evaluatePages(await fetchPages(`titles=${titleCandidates.map(encodeURIComponent).join('|')}`));
+      if (approvedTitle) return { valid: true, canonical: approvedTitle, source: 'wiktionary' };
+
+      approvedTitle = evaluatePages(await fetchPages(
+        `generator=search&gsrsearch=${encodeURIComponent(clean)}&gsrlimit=5&gsrnamespace=0`));
+      if (approvedTitle) return { valid: true, canonical: approvedTitle, source: 'wiktionary' };
+
+      return { valid: false };
+    }
+
+    // Bank already failed: run the three free sources in parallel under one
+    // ~6s budget, first approval wins and is recorded with its source tag.
+    async function verifyExternalSources(q, rawInput) {
+      const clean = String(rawInput || '').trim();
+      if (clean.length < 2 || isGenericAnswer(q, clean)) return { valid: false, generic: isGenericAnswer(q, clean) };
+      const deadline = Date.now() + 6000;
+      const checks = [
+        verifyWithWikipedia(q, clean, deadline),
+        verifyWithWikidata(q, clean, deadline),
+        verifyWithWiktionary(q, clean, deadline)
+      ];
+      const winner = await new Promise(resolve => {
+        let pending = checks.length;
+        let settled = false;
+        checks.forEach(p => {
+          Promise.resolve(p).then(res => {
+            if (!settled && res && res.valid) {
+              settled = true;
+              resolve(res);
+            }
+          }).catch(() => {}).finally(() => {
+            pending -= 1;
+            if (!settled && pending === 0) resolve({ valid: false });
+          });
+        });
+      });
+      if (winner && winner.valid) return checkerApprove(q, winner.canonical, winner.source);
       return { valid: false };
     }
 
@@ -9696,7 +10008,7 @@
         const key = canonical || raw;
         bq.validCounts[key] = (bq.validCounts[key] || 0) + 1;
         incrementCloudStat(q.id, key);
-      } else if (raw && raw.trim().length >= 2 && !isBlockedAnswerCached(q.id, raw)) {
+      } else if (raw && raw.trim().length >= 2 && !isBlockedAnswerCached(q.id, raw) && !isGenericAnswer(q, raw)) {
         const cleanRaw = raw.trim();
         bq.wrongCounts[cleanRaw] = (bq.wrongCounts[cleanRaw] || 0) + 1;
         const dismissKey = `${q.id}::${cleanRaw}`;
@@ -10194,11 +10506,11 @@
         document.getElementById('ai-loading-text').textContent = 'בודק...';
         document.getElementById('ai-loading').classList.remove('hidden');
 
-        // 1. Free Hebrew Wikipedia auto-judge
-        const wikiRes = await verifyWithWikipedia(q, raw);
-        if (wikiRes.valid) {
-          result = { valid: true, canonical: wikiRes.canonical, pct: 0, score: 100 };
-          externalSource = 'wiki';
+        // 1. Free sources in parallel: Wikipedia + Wikidata + Wiktionary
+        const extRes = await verifyExternalSources(q, raw);
+        if (extRes.valid) {
+          result = { valid: true, canonical: extRes.canonical, pct: 0, score: 100 };
+          externalSource = extRes.source;
         } else if (isAiJudgeActive()) {
           // 2. Optional Gemini API judge
           const aiRes = await verifyWithGemini(q, raw);
@@ -10292,7 +10604,7 @@
         document.getElementById('hud-altitude').textContent = `${(game.score * 10).toLocaleString('he-IL')} מ׳`;
         updateAltitudeVisuals(game.score * 10);
 
-        if (externalSource === 'wiki') {
+        if (externalSource && externalSource !== 'gemini') {
           sfx.playFirst();
           triggerParticles(30);
           badge.classList.add('badge-first');
@@ -12407,9 +12719,9 @@
       if (!evalRes.valid && !evalRes.blocked) {
         document.getElementById('party-answer-form').classList.add('hidden');
         document.getElementById('party-checking-box').classList.remove('hidden');
-        const wikiRes = await verifyWithWikipedia(q, raw);
-        if (wikiRes.valid) {
-          evalRes = { valid: true, canonical: wikiRes.canonical };
+        const extRes = await verifyExternalSources(q, raw);
+        if (extRes.valid) {
+          evalRes = { valid: true, canonical: extRes.canonical, source: extRes.source };
           wikiVerified = true;
         } else if (isAiJudgeActive()) {
           const aiRes = await verifyWithGemini(q, raw);
@@ -12418,8 +12730,9 @@
             wikiVerified = true;
           }
         }
-        if (!evalRes.valid && raw.trim().length >= 2) {
-          // Same pending-review queue as solo, so the word can be approved for everyone
+        if (!evalRes.valid && !evalRes.generic && raw.trim().length >= 2) {
+          // Same pending-review queue as solo, so the word can be approved for everyone.
+          // Generic category words are hard-rejected and never reach the owner.
           pushPendingWordToCloud(q.id, raw.trim());
         }
       }
@@ -12434,7 +12747,8 @@
         normKey,
         valid: !!evalRes.valid,
         wikiVerified,
-        pendingReview: !evalRes.valid && !evalRes.blocked,
+        pendingReview: !evalRes.valid && !evalRes.blocked && !evalRes.generic,
+        checkerSource: evalRes.source || null,
         timeout: false,
         submittedAt: Date.now()
       };
